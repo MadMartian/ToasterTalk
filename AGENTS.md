@@ -10,7 +10,7 @@ This project uses Spec-Driven Development (SDD). Project documentation lives in 
 
 Read these files first:
 - `sdd/PRODUCT.md` — What this project is, why it exists, and the full vocabulary reference
-- `sdd/TDD.md` — Behavioural contract (131 rubrics across 15 functional areas). Read the table of contents first (~15 lines), then the sections relevant to your task.
+- `sdd/TDD.md` — Behavioural contract (132 rubrics across 15 functional areas). Read the table of contents first (~15 lines), then the sections relevant to your task.
 
 ### If you are contributing to this project — or building, running, or testing it
 

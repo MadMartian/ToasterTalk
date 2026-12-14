@@ -119,7 +119,8 @@ pub struct SendParams {
     pub to: String,
     /// Message body (max 100 KB).
     pub message: String,
-    /// Message TTL in seconds. Defaults to the server default (660s).
+    /// Message TTL in seconds. Defaults to the server default (660s). A value over
+    /// the server maximum is capped to it, and the response carries a `warning`.
     pub ttl_secs: Option<u64>,
     /// How long to wait for the recipient to reply (seconds).
     /// Omit for fire-and-forget (returns immediately after enqueue).
@@ -281,6 +282,9 @@ impl ToasterServer {
         {
             Ok(r) => {
                 let mut out = format!("message_id: {}\nttl_secs: {}\n", r.message_id, r.ttl_secs);
+                if let Some(w) = &r.warning {
+                    out.push_str(&format!("warning: \"{w}\"\n"));
+                }
                 if let Some(ls) = &r.last_seen {
                     out.push_str(&format!("last_seen: \"{ls}\"\n"));
                 }

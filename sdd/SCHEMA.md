@@ -140,7 +140,7 @@ unless `await_reply_secs` is set.
 | `room_name` | `string` | yes | The room to send in. Required now that one session's shared inbox can span several rooms — `to` alone no longer disambiguates which room's member namespace to search. |
 | `to` | `string` | yes | Recipient member name (must be in the same room). |
 | `message` | `string` | yes | Body, max 100 KB. |
-| `ttl_secs` | `u64` | no | Message TTL. Default `default_ttl_secs` (660). Rejected if `> max_ttl_secs`. |
+| `ttl_secs` | `u64` | no | Message TTL. Default `default_ttl_secs` (660). Capped to `max_ttl_secs` if larger, with a `warning` in the response. |
 | `await_reply_secs` | `u64` | no | Block until a reply *tagged with `room_name`* lands in the sender's own inbox or this elapses (mandatory room-filtered wait — a reply from one of the sender's other rooms does not satisfy it and stays queued). Clamped to `max_await_reply_secs`. Omit for fire-and-forget. |
 
 **Response:**
@@ -148,7 +148,8 @@ unless `await_reply_secs` is set.
 | Field | Type | Optional | Description |
 |-------|------|----------|-------------|
 | `message_id` | `uuid` | no | Id of the enqueued message. |
-| `ttl_secs` | `u64` | no | **Effective** TTL applied. When `await_reply_secs` is set this is `await_reply_secs + ttl_secs` (so the message cannot expire before the reply window closes). |
+| `ttl_secs` | `u64` | no | **Effective** TTL applied. When `await_reply_secs` is set this is `await_reply_secs + ttl_secs` (so the message cannot expire before the reply window closes). The declared `ttl_secs` is capped before this addition. |
+| `warning` | `string` | yes | Present only when the requested `ttl_secs` exceeded `max_ttl_secs` and was capped; names both values. |
 | `last_seen` | `string` | yes | Human-readable idle duration (e.g. `"4 hours ago"`), present only when the recipient has not been seen within `idle_threshold_secs`. |
 | `timeout` | `"none" \| "elapsed" \| "capped" \| "preempted"` | yes | Present only when `await_reply_secs` was set. `none` = a reply was returned; `elapsed` = the wait expired with no reply; `capped` = an `X-Host-Cap-Secs` host limit cut the wait short (message already delivered — continue with `receive`, never re-`send`); `preempted` = a newer blocking call from the same member claimed the inbox's single receive slot and aborted this wait (nothing delivered, nothing lost — the newer call owns the wait now; almost always means concurrent blocking calls were issued). |
 | `remaining` | `int` | yes | Present only when a send-with-reply drain left more messages from `room_name` queued because it hit `max_receive_batch` (same cap as `receive`). The awaited reply may be among them — continue with `receive` (`room: room_name`), never re-`send`. Omitted when `0` and always for fire-and-forget. |
@@ -158,7 +159,7 @@ Errors: `RoomNotFound` (unknown `room_name`), `NotConnectedToRoom` (the session
 has not joined `room_name`), `RecipientEvicted` (recipient gone at enqueue or
 during the reply-wait — never returns a `message_id` in this case),
 `MemberNotFound` (recipient not present in `room_name`), `InboxFull`,
-`MessageTooLarge`, `MessageTtlExceeded`, `InvalidSessionToken`, `Superseded`.
+`MessageTooLarge`, `InvalidSessionToken`, `Superseded`.
 
 ### `receive`
 

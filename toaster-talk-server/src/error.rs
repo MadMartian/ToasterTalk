@@ -42,9 +42,6 @@ pub enum Error {
     #[error("message body is {size} bytes, exceeds maximum {max} bytes")]
     MessageTooLarge { size: usize, max: usize },
 
-    #[error("message TTL {given_secs}s exceeds configured maximum {max_secs}s")]
-    MessageTtlExceeded { given_secs: u64, max_secs: u64 },
-
     #[error("room TTL {given_days} days exceeds configured maximum {max_days} days")]
     RoomTtlExceeded { given_days: u64, max_days: u64 },
 

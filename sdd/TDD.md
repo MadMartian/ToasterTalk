@@ -9,7 +9,7 @@
 | 3 | Receive | 3.1 – 3.13   |
 | 4 | Send-with-reply | 4.1 – 4.5   |
 | 5 | General Tools | 5.1 – 5.3   |
-| 6 | Message TTL | 6.1 – 6.3   |
+| 6 | Message TTL | 6.1 – 6.4   |
 | 7 | Auth and isolation | 7.1 – 7.2   |
 | 8 | Configuration | 8.1 – 8.20  |
 | 9 | Error handling | 9.1 – 9.7   |
@@ -320,6 +320,10 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **Given** a member sends a message with an explicit TTL
 - **When** that TTL elapses without the message being delivered to the intended member
 - **Then** the message is discarded
+
+### 6.4
+- **When** a member sends a message with a TTL longer than the configured maximum
+- **Then** the message is accepted with its TTL capped at the maximum, and the sender is warned
 
 ---
 

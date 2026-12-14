@@ -20,6 +20,8 @@ use uuid::Uuid;
 pub struct SendResult {
     pub message_id: Uuid,
     pub ttl_secs: u64,
+    /// Set if the requested TTL exceeded `max_message_ttl_secs` and was capped.
+    pub warning: Option<String>,
     /// Set if the recipient has not been seen within the idle threshold.
     pub last_seen: Option<String>,
     /// The reply(ies) delivered to a send-with-reply during its wait. Always empty
@@ -77,12 +79,23 @@ pub async fn handle_send(
     }
 
     // Resolve and validate TTL
-    let ttl_secs = ttl_secs.unwrap_or(config.default_message_ttl_secs);
+    // An over-maximum TTL is capped rather than rejected, and the caller is told.
+    let mut ttl_secs = ttl_secs.unwrap_or(config.default_message_ttl_secs);
+    let mut warning = None;
     if ttl_secs > config.max_message_ttl_secs {
-        return Err(Error::MessageTtlExceeded {
-            given_secs: ttl_secs,
-            max_secs: config.max_message_ttl_secs,
-        });
+        let max_secs = config.max_message_ttl_secs;
+        warn!(
+            session = %session_id(&session_token),
+            room = %room_name,
+            to = %to,
+            requested_ttl_secs = ttl_secs,
+            max_ttl_secs = max_secs,
+            "message TTL exceeds configured maximum — capped"
+        );
+        warning = Some(format!(
+            "requested message TTL {ttl_secs}s exceeds configured maximum; capped to {max_secs}s"
+        ));
+        ttl_secs = max_secs;
     }
 
     // When the caller is waiting for a reply, extend the message lifetime so it
@@ -290,6 +303,7 @@ pub async fn handle_send(
     Ok(SendResult {
         message_id,
         ttl_secs: effective_ttl_secs,
+        warning,
         last_seen: last_seen_str,
         messages: all_messages,
         remaining: reply_remaining,
@@ -585,6 +599,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.ttl_secs, config.default_message_ttl_secs);
+        assert!(result.warning.is_none());
     }
 
     #[tokio::test]
@@ -614,7 +629,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_ttl_exceeds_maximum() {
+    async fn test_send_ttl_over_maximum_is_capped_with_warning() {
+        // Rubric 6.4: an over-maximum TTL is accepted, capped, and warned about.
         let dir = TempDir::new().unwrap();
         let (app, store, alice, _) = connect_two(&dir).await;
 
@@ -630,11 +646,12 @@ mod tests {
             None,
             None,
         )
-        .await;
-        assert!(matches!(
-            result.unwrap_err(),
-            crate::error::Error::MessageTtlExceeded { .. }
-        ));
+        .await
+        .unwrap();
+        let max = test_config().max_message_ttl_secs;
+        assert_eq!(result.ttl_secs, max);
+        let warning = result.warning.expect("capping must warn the caller");
+        assert!(warning.contains("9999") && warning.contains(&max.to_string()));
     }
 
     #[tokio::test]

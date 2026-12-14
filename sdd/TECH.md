@@ -97,7 +97,7 @@ Both transports are registered by URL against the same server process on the sam
 | `connect` | `old_session_token?` | `{session_token}` | No |
 | `join` | `session_token`, `room_token?`, `seat_token?`, `member_name` | `{room}` | No |
 | `leave` | `session_token`, `room_name` | `{room, member_name}` | No |
-| `send` | `session_token`, `room_name`, `to`, `message`, `ttl_secs?`, `await_reply_secs?` | `{message_id, ttl_secs, last_seen?, timeout?, remaining?, messages[]}` | Only if `await_reply_secs` set |
+| `send` | `session_token`, `room_name`, `to`, `message`, `ttl_secs?`, `await_reply_secs?` | `{message_id, ttl_secs, warning?, last_seen?, timeout?, remaining?, messages[]}` | Only if `await_reply_secs` set |
 | `receive` | `session_token`, `timeout_secs?`, `room?` | `{timeout, remaining, messages[]}` | Yes |
 | `members` | `session_token`, `room_name` | `{room, member_count, members[]}` | No |
 
