@@ -14,7 +14,7 @@
 # the store_path *location* itself is restart-only.
 
 bind        = "0.0.0.0"                      # [restart-only] Listening address for MCP endpoint
-port        = 6669                            # [restart-only] MCP endpoint port
+port        = 16669                           # [restart-only] MCP endpoint port
 log_level   = "info"                          # trace | debug | info | warn | error
 mgmt_socket = "/run/toaster-talk/mgmt.sock"   # [restart-only] Unix socket for toaster-talk-cli
 

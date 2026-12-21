@@ -38,7 +38,7 @@ Some behaviors — the real MCP transport, client disconnect / reconnect (supers
 
 - **Run the manual suite after any change touching**: session lifecycle (connect / supersede / evict), the inbox or receive slot, send-with-reply, the HTTP/SSE transport, or the TTL sweep. A change limited to config parsing, documentation, or a leaf that none of those depend on does not require it.
 - Each scenario asserts against a documented operator-`dump` signature. **Dump-verify every concurrency step before reading its outcome** — an unverified interleaving is not a result (ANTI-PATTERNS #13).
-- The dev instance is fully isolated from production (port 6678 vs 6669, ephemeral state, per-invocation MCP registration); the suite must never touch a production room.
+- The dev instance is fully isolated from production (port 6678 vs 16669, ephemeral state, per-invocation MCP registration); the suite must never touch a production room.
 
 ## Input and output sanitization
 

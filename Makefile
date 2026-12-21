@@ -32,7 +32,7 @@ endif
 build:
 	cargo build --release
 
-# ── Manual-test dev instance (isolated from prod :6669) ───────────────────────
+# ── Manual-test dev instance (isolated from prod :16669) ───────────────────────
 # Runs a throwaway server from the repo on :6678 with all state under
 # $(DEV_TMP) and $(DEV_STATE) (ephemeral / gitignored). See
 # toaster-talk-server/tests/MANUAL-TEST.md.

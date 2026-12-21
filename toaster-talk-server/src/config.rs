@@ -40,7 +40,9 @@ pub struct TlsFiles {
 // ── Defaults ────────────────────────────────────────────────────────────────
 
 const DEFAULT_BIND: &str = "127.0.0.1";
-const DEFAULT_PORT: u16 = 6669;
+/// Must stay off the WHATWG Fetch "bad ports" list (e.g. 6665-6669): Node-based MCP
+/// hosts refuse those outright. See ANTI-PATTERNS #18.
+const DEFAULT_PORT: u16 = 16669;
 const DEFAULT_LOG_LEVEL: &str = "info";
 const DEFAULT_MAX_ROOMS: usize = 50;
 const DEFAULT_ROOM_TTL_DAYS: u64 = 30;
@@ -757,7 +759,7 @@ mod tests {
         let config = Config::load(&no_args()).unwrap();
         clear_test_secret();
         assert_eq!(config.bind, "127.0.0.1");
-        assert_eq!(config.port, 6669);
+        assert_eq!(config.port, 16669);
         assert_eq!(config.max_rooms, 50);
         assert_eq!(config.default_message_ttl_secs, 660);
         // No default — set_test_secret supplies the mandatory value.
@@ -825,10 +827,10 @@ mod tests {
         std::env::remove_var("TOASTER_PORT");
         std::env::remove_var("TOASTER_DEFAULT_MESSAGE_TTL_SECS");
 
-        // Startup baseline: default message TTL (660) and default port (6669).
+        // Startup baseline: default message TTL (660) and default port (16669).
         let startup = Config::load(&no_args()).unwrap();
         assert_eq!(startup.default_message_ttl_secs, 660);
-        assert_eq!(startup.port, 6669);
+        assert_eq!(startup.port, 16669);
 
         // Operator edit: a tunable key changes, and a restart-only key (port) is also
         // changed — the latter must be ignored on reload.

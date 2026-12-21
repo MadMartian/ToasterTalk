@@ -388,7 +388,7 @@ change: *live* = takes effect on the next tool call / sweep / mgmt connection;
 | Key (env) | Type | Default | Reload | Description |
 |-----------|------|---------|--------|-------------|
 | `bind` (`TOASTER_BIND`) | `string` | `"127.0.0.1"` | restart | MCP listening address (`0.0.0.0` for external). |
-| `port` (`TOASTER_PORT`) | `u16` | `6669` | restart | MCP endpoint port. |
+| `port` (`TOASTER_PORT`) | `u16` | `16669` | restart | MCP endpoint port. Must not be on the [WHATWG Fetch blocked-port list](https://fetch.spec.whatwg.org/#port-blocking) (e.g. 6665–6669): MCP hosts built on Node's `fetch` refuse to connect to those. |
 | `tls_cert` (`TOASTER_TLS_CERT`) | `path` | unset | live† | PEM certificate chain, leaf first. Relative paths in the file resolve against the config directory. Set together with `tls_key` to serve HTTPS only; setting just one, or an unreadable or mismatched pair, is a fatal startup error. |
 | `tls_key` (`TOASTER_TLS_KEY`) | `path` | unset | live† | PEM private key (unencrypted) for `tls_cert`. Same resolution rules. |
 | `log_level` (`TOASTER_LOG_LEVEL`) | `string` | `"info"` | live | `trace\|debug\|info\|warn\|error`. `RUST_LOG`, if set, wins for the process lifetime. |

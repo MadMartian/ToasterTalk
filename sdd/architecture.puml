@@ -57,7 +57,7 @@ skinparam note {
 
 ' ── Diagram ───────────────────────────────────────────────────────────────────
 rectangle "toaster-talk-server  (system service)" as Server {
-  component "**MCP HTTP(S)**\n:6669\n\nPOST /mcp\nGET /sse  ·  POST /message" as HTTP  <<server>>
+  component "**MCP HTTP(S)**\n:16669\n\nPOST /mcp\nGET /sse  ·  POST /message" as HTTP  <<server>>
   database  "**RoomStore**\n(rooms.yaml)"                                    as Store
   component "**TTL sweeper**"                                                as Sweep <<server>>
   component "**Mgmt**\nUnix socket"                                          as Mgmt  <<server>>

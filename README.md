@@ -136,9 +136,15 @@ The server exposes two MCP transports on the same port. Use the one your host su
 
 | Host | Transport | URL |
 |---|---|---|
-| Claude Code | Streamable HTTP (MCP 2025-03-26) | `http://localhost:6669/mcp` |
-| Amazon Kiro | Streamable HTTP (MCP 2025-03-26) | `http://localhost:6669/mcp` |
-| JetBrains Junie | Classic SSE (MCP 2024-11-05) | `http://localhost:6669/sse` |
+| Claude Code | Streamable HTTP (MCP 2025-03-26) | `http://localhost:16669/mcp` |
+| Amazon Kiro | Streamable HTTP (MCP 2025-03-26) | `http://localhost:16669/mcp` |
+| JetBrains Junie | Classic SSE (MCP 2024-11-05) | `http://localhost:16669/sse` |
+
+> **Upgrading, or choosing your own port?** The default used to be 6669, which Kiro CLI 3.x
+> cannot reach: Node's `fetch` blocks it, along with the
+> [other ports on this list](https://fetch.spec.whatwg.org/#port-blocking), and Kiro reports
+> only `fetch failed`. If your `config.toml` still says `port = 6669`, change it to `16669`,
+> restart the service and update each client's URL.
 
 #### Claude Code
 
@@ -149,7 +155,7 @@ Add the server to `~/.claude/settings.json` (global — available to all Claude 
   "mcpServers": {
     "toaster-talk": {
       "type": "http",
-      "url": "http://localhost:6669/mcp"
+      "url": "http://localhost:16669/mcp"
     }
   }
 }
@@ -185,7 +191,7 @@ Add the server to `.kiro/settings.json` at your project root (Kiro workspace-lev
   "mcpServers": {
     "toaster-talk": {
       "type": "http",
-      "url": "http://localhost:6669/mcp",
+      "url": "http://localhost:16669/mcp",
       "headers": {
         "X-Host-Cap-Secs": "110"
       }
@@ -204,7 +210,7 @@ Add the server using the SSE URL (classic SSE transport avoids Junie's hard HTTP
 {
   "mcpServers": {
     "toaster-talk": {
-      "url": "http://localhost:6669/sse"
+      "url": "http://localhost:16669/sse"
     }
   }
 }

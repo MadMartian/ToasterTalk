@@ -21,6 +21,7 @@ Lessons from non-obvious bugs discovered during development. Each entry document
 | 15 | A soft "don't improvise" probe brief let a sub-agent invent a fake API shortcut instead of admitting a scenario was hard to hit |
 | 16 | A periodic sweep that walks rooms→members silently misses state that never reached a room in the first place |
 | 17 | An ad-hoc manual-test invocation that bypasses `make manual-test` loses its permission grants and its dev-up/dev-down safety net |
+| 18 | Defaulting to a port that `fetch`-based MCP hosts refuse to connect to |
 
 ---
 
@@ -279,3 +280,19 @@ Lessons from non-obvious bugs discovered during development. Each entry document
 **Lesson**: A `make` target's prerequisite chain grants capabilities to whatever runs *inside* the recipe that a hand-copied version of the same command does not — reconstructing "roughly the same invocation" from a Makefile target is not equivalent to invoking the target itself; override with the target's own variable (`BRIEF=`), don't rebuild the command around it. Separately, an idempotency guard keyed on a tracking file (not the resource it tracks) desyncs the moment something touches the file without touching the resource — check the actual resource (the port, the process) when doing so is cheap.
 
 **Cost**: 4 attempts before success, including one unnecessary full `cargo build --release` from a wiped `target/` and manual `ps`/`ss`/`kill` process forensics — Severity: Medium
+
+## 18. Defaulting to a port that `fetch`-based MCP hosts refuse to connect to
+
+**Symptom**: After an upgrade from Kiro CLI 2.16.2 to 3.13.0, Kiro could not connect to the server. Its MCP log said only `Failed to connect ... "error":"fetch failed"`. The server was healthy, `curl` reached it, and Claude Code kept working.
+
+**What was tried**:
+- Suspected certificate trust, because TLS had just been enabled. Setting `NODE_EXTRA_CA_CERTS` changed nothing, although the variable was confirmed present in the environment of Kiro's Node process.
+- Called `fetch` from Kiro's bundled Node directly and printed the error's `cause`, which read `bad port`. The same server relayed through port 16669 connected.
+
+**Root cause**: The WHATWG Fetch standard forbids connections to a fixed list of ports, a browser defence against cross-protocol attacks. The list includes 6665–6669 (IRC), and Node's `fetch` enforces it. The server's default was 6669. The refusal happens inside the client before any packet is sent, so the server logs show nothing.
+
+**Resolution**: The default port is now 16669, which is off the list and below the usual ephemeral port ranges.
+
+**Lesson**: A default port must be reachable by every supported host, so check any new one (production or dev) against the [Fetch blocked-port list](https://fetch.spec.whatwg.org/#port-blocking). When a Node-based host reports `fetch failed`, read the error's `cause` before theorising: that message is a wrapper that looks the same for a blocked port, an untrusted certificate and a refused connection.
+
+**Cost**: Several diagnostic rounds, with a plausible but wrong TLS theory first; Kiro 3.x could not connect to any default install — Severity: Medium

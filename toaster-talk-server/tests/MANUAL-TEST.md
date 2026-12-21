@@ -19,7 +19,7 @@ the HTTP/SSE transport, or the TTL sweep.** See POLICY.md (build pipeline).
 
 | | Production (Unix) | Production (Windows) | Dev (this suite) |
 |---|---|---|---|
-| Port | 6669 | 6669 | **6678** |
+| Port | 16669 | 16669 | **6678** |
 | Launch | systemd | Windows service (`deploy/install.ps1`) | `make dev-up` (from the repo) |
 | State | `/var/lib`, `/run` | `%ProgramData%\ToasterTalk` | `/tmp/toaster-talk-dev/`, `target/dev-instance/` (ephemeral / gitignored) |
 | Scratch files | n/a | n/a | `target/dev-instance/scratch/` — any transient file the orchestrator or a probe writes goes here, never the repo root; created by `dev-up`, wiped by `dev-down` |

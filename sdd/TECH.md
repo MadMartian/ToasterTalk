@@ -89,7 +89,7 @@ For the exact 2-line / 3-line file layouts and the filename-derivation rules, se
 
 ### MCP client configuration
 
-Both transports are registered by URL against the same server process on the same port: streamable-HTTP hosts (Claude Code, Kiro) use `http://<host>:6669/mcp`; classic-SSE hosts (Junie) use `http://<host>:6669/sse` (`https://` when TLS is configured). See README §3 for the per-host client-config JSON and the `X-Host-Cap-Secs` header.
+Both transports are registered by URL against the same server process on the same port: streamable-HTTP hosts (Claude Code, Kiro) use `http://<host>:16669/mcp`; classic-SSE hosts (Junie) use `http://<host>:16669/sse` (`https://` when TLS is configured). See README §3 for the per-host client-config JSON and the `X-Host-Cap-Secs` header.
 
 ## MCP tools
 

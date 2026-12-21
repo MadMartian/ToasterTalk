@@ -105,7 +105,7 @@ function Install-ToasterTalk {
 # every platform; only the path-shaped defaults below differ — see SCHEMA.md).
 
 bind        = "127.0.0.1"
-port        = 6669
+port        = 16669
 log_level   = "info"
 mgmt_socket = '\\.\pipe\toaster-talk'
 
