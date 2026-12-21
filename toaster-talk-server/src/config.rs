@@ -1266,16 +1266,23 @@ mod tests {
 
         assert_eq!(load_with_tls(dir.path(), "").unwrap().tls, None);
 
+        // A real absolute path: a literal like "/abs" is drive-relative on Windows. The
+        // TOML literal string (single quotes) keeps Windows backslashes unescaped.
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let abs_key = elsewhere.path().join("server.key");
         let cfg = load_with_tls(
             dir.path(),
-            "tls_cert = \"server.crt\"\ntls_key = \"/abs/server.key\"\n",
+            &format!(
+                "tls_cert = \"server.crt\"\ntls_key = '{}'\n",
+                abs_key.display()
+            ),
         )
         .unwrap();
         assert_eq!(
             cfg.tls,
             Some(TlsFiles {
                 cert: dir.path().join("server.crt"),
-                key: PathBuf::from("/abs/server.key"),
+                key: abs_key,
             })
         );
     }
