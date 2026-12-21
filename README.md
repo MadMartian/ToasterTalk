@@ -184,7 +184,7 @@ Or add it to `.claude/settings.json` inside a specific project directory to limi
 
 #### Amazon Kiro
 
-Add the server to `.kiro/settings.json` at your project root (Kiro workspace-level MCP config). The `X-Host-Cap-Secs` header is required — Kiro imposes a hard ~120 s HTTP timeout and the server uses this header to return before the limit fires:
+Add the server to `.kiro/settings/mcp.json` at your project root (Kiro workspace-level MCP config). The `X-Host-Cap-Secs` header is required — Kiro imposes a hard ~120 s HTTP timeout and the server uses this header to return before the limit fires:
 
 ```json
 {
@@ -200,7 +200,7 @@ Add the server to `.kiro/settings.json` at your project root (Kiro workspace-lev
 }
 ```
 
-For user-level configuration (available across all Kiro workspaces), add the same block to Kiro's global MCP settings file (`~/.kiro/settings.json` or via **Kiro → Preferences → MCP Servers**).
+For user-level configuration (available across all Kiro workspaces), add the same block to Kiro's global MCP settings file (`~/.kiro/settings/mcp.json` or via **Kiro → Preferences → MCP Servers**).
 
 #### JetBrains Junie
 
