@@ -109,6 +109,10 @@ port        = 6669
 log_level   = "info"
 mgmt_socket = '\\.\pipe\toaster-talk'
 
+# Optional TLS: set both to serve HTTPS only (see README, "Enable TLS").
+# tls_cert = "server.crt"
+# tls_key  = "server.key"
+
 master_secret_file = "master.secret"
 
 [rooms]

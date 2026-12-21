@@ -11,6 +11,20 @@ DEV_CLI      := target/release/toaster-talk-cli --socket $(DEV_SOCK) --token-dir
 # run (throwaway scripts, curl output, ad-hoc dumps) — never the repo root.
 # Gitignored via /target, wiped every dev-down alongside the rest of dev state.
 DEV_SCRATCH  := $(DEV_STATE)/scratch
+DEV_CERT     := $(DEV_STATE)/tls.crt
+DEV_KEY      := $(DEV_STATE)/tls.key
+
+# `TLS=1` runs the same dev instance over HTTPS with a throwaway self-signed
+# certificate, which the manual-test session is told to trust.
+ifdef TLS
+DEV_SERVER_ENV := TOASTER_TLS_CERT=$(DEV_CERT) TOASTER_TLS_KEY=$(DEV_KEY)
+DEV_CLIENT_ENV := NODE_EXTRA_CA_CERTS=$(abspath $(DEV_CERT))
+DEV_MCP        := deploy/dev-mcp-tls.json
+else
+DEV_SERVER_ENV :=
+DEV_CLIENT_ENV :=
+DEV_MCP        := deploy/dev-mcp.json
+endif
 
 .PHONY: build install uninstall dev-up dev-down dev-status manual-test \
        _install-linux _uninstall-linux _install-macos _uninstall-macos
@@ -31,7 +45,12 @@ dev-up: build
 	@if [ -f $(DEV_STATE)/dev.pid ] && kill -0 $$(cat $(DEV_STATE)/dev.pid) 2>/dev/null; then \
 		echo "dev instance already running (PID $$(cat $(DEV_STATE)/dev.pid))"; exit 0; fi
 	@rm -f $(DEV_TMP)/rooms.yaml
-	@nohup target/release/toaster-talk-server --config deploy/config.dev.toml \
+ifdef TLS
+	@test -s $(DEV_CERT) || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+		-nodes -days 365 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" \
+		-keyout $(DEV_KEY) -out $(DEV_CERT)
+endif
+	@$(DEV_SERVER_ENV) nohup target/release/toaster-talk-server --config deploy/config.dev.toml \
 		> $(DEV_STATE)/dev.log 2>&1 & echo $$! > $(DEV_STATE)/dev.pid
 	@echo "dev instance starting (PID $$(cat $(DEV_STATE)/dev.pid)); waiting for :6678 ..."
 	@for i in $$(seq 1 40); do \
@@ -66,7 +85,7 @@ MANUAL_TOOLS := Task Read ToolSearch SendMessage \
 	mcp__ToasterTalkDev__* \
 	'Bash(target/release/toaster-talk-cli:*)' 'Bash(yq:*)'
 manual-test: dev-up
-	claude --mcp-config deploy/dev-mcp.json --strict-mcp-config \
+	$(DEV_CLIENT_ENV) claude --mcp-config $(DEV_MCP) --strict-mcp-config \
 		--append-system-prompt-file toaster-talk-server/tests/orchestrator-brief.md \
 		--allowedTools $(MANUAL_TOOLS) \
 		-p "$(BRIEF)"; $(MAKE) dev-down

@@ -17,6 +17,7 @@
 | 11 | Room & Member Name Validation | 11.1, 11.1b, 11.2, 11.3 |
 | 12 | Seat Tokens | 12.1 – 12.7 |
 | 13 | Diagnostics | 13.1 – 13.13 |
+| 14 | Transport Encryption | 14.1 – 14.7 |
 
 ---
 
@@ -815,3 +816,49 @@ receive without restarting the server or kicking members.
   last one happened (or that there has been none), and whether the seat is frozen and for how much longer — so
   credential contention is visible without reading the journal, and no token appears in the output
   (`memberships: []`, connected far longer than a `connect`→`join` round-trip should ever take)
+
+---
+
+## 14. Transport Encryption
+
+### 14.1
+
+- **Given** no server certificate is configured
+- **When** an agent connects
+- **Then** it connects over plain HTTP
+
+### 14.2
+
+- **Given** a server certificate and key are configured
+- **When** agents connect on either MCP transport and join, send and receive
+- **Then** the whole exchange succeeds and is encrypted
+
+### 14.3
+
+- **Given** a server certificate and key are configured
+- **When** a client makes a plaintext request, from the same machine or another
+- **Then** the request is refused
+
+### 14.4
+
+- **Given** TLS settings that are incomplete, unreadable, or whose certificate and key do not match
+- **When** the server starts
+- **Then** it refuses to start with an error naming the problem, and never serves plaintext instead
+
+### 14.5
+
+- **Given** a TLS connection held open by a blocking call
+- **When** another client's handshake stalls or fails
+- **Then** the held call is unaffected and further clients can still connect
+
+### 14.6
+
+- **Given** the operator replaces the certificate and key of a running server
+- **When** a configuration reload is triggered
+- **Then** new connections are offered the new certificate and no agent session is lost
+
+### 14.7
+
+- **Given** the certificate or key of a running server has become unreadable or mismatched
+- **When** a configuration reload is triggered
+- **Then** the server keeps presenting the certificate it had and logs an error

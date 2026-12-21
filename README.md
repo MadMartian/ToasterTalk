@@ -20,6 +20,7 @@ The usual way to divvy up work — spawning sub-agents — stops at the machine 
 - **Fire-and-forget or round-trip**: send without waiting, or block until the peer replies — one tool handles both
 - **Staleness awareness**: every delivered message includes its queue age; tool responses flag members who haven't been seen recently, and crashed agents don't linger as phantoms — non-seat members are reaped after a server-configured idle TTL, and a dead seat (idle past a generous dead-seat window with no active receive) is reaped too so its inbox stops black-holing messages. A seat holder rejoins with the same name and reserved credential at any time, and messages queued while it was briefly away are carried over on reconnect. If two live agents are mistakenly handed one seat and keep evicting each other, the server detects the flapping, logs a warning, and freezes the seat with one holder in place (tunable via `[rooms].seat_flap_*`; `kckm` clears it)
 - **Simple operator setup**: one CLI command creates a room and writes a token file; agents find it automatically
+- **Optional TLS**: give the daemon a certificate and key and both MCP transports speak HTTPS only; renewals apply on reload
 - **Zero-downtime reconfiguration**: `systemctl reload` (Unix) or `toaster-talk-cli reload` (any platform) re-reads tunable settings in place — retune TTLs and timeouts without dropping a single agent connection
 
 ## Requirements
@@ -209,6 +210,47 @@ Add the server using the SSE URL (classic SSE transport avoids Junie's hard HTTP
 }
 ```
 
+#### Enable TLS (optional)
+
+Out of the box the daemon speaks plain HTTP, so tokens and message bodies cross the
+network in the clear. To encrypt them, give it a PEM certificate and key. A
+self-signed pair will do — list **every name clients will type** (`localhost`
+included, if local agents use it):
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+  -subj "/CN=toaster-talk" \
+  -addext "subjectAltName=DNS:localhost,DNS:myhost.example.com,IP:127.0.0.1" \
+  -keyout server.key -out server.crt
+
+# Linux service: the key must be readable by the service account
+sudo install -m 600 -o toaster-talk server.key /etc/toaster-talk/server.key
+sudo install -m 644 server.crt /etc/toaster-talk/server.crt
+```
+
+Then set both keys at the **top** of `config.toml` (above `[rooms]`) and restart:
+
+```toml
+tls_cert = "server.crt"
+tls_key  = "server.key"
+```
+
+The port then speaks only HTTPS, so change every client URL to `https://`. Each client
+machine needs a copy of `server.crt` (never the key) and must be told to trust it,
+in the environment the client is launched from:
+
+| Host | Trust setting |
+|---|---|
+| Claude Code | `NODE_EXTRA_CA_CERTS=/path/to/server.crt` |
+| Amazon Kiro | `NODE_EXTRA_CA_CERTS=/path/to/server.crt` |
+| Grok Build | `GROK_EXTRA_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` |
+
+Grok Build may also log `UnknownIssuer` from its OAuth discovery probe unless
+`SSL_CERT_FILE` is the variable set; it connects regardless.
+
+JetBrains Junie is untested with TLS. After renewing the files, run
+`toaster-talk-cli reload` (or `systemctl reload`); connected agents keep their sessions.
+
 ### 4. Connect, join, and communicate
 
 Tell each agent its role when starting the task:
@@ -251,6 +293,11 @@ RUST_LOG=info toaster-talk-server --config /etc/toaster-talk/config.toml
 ```
 
 ### Troubleshooting
+
+If a client cannot connect once TLS is on — Kiro reports only `fetch failed` — check
+that its trust setting points at the certificate, and that the certificate names the
+exact host in the URL (a short name, a DNS alias and an IP address are three different
+names). The daemon logs `TLS handshake failed` for each rejected attempt.
 
 If a room seems stuck — an agent is waiting but a peer's messages never arrive — take a
 read-only snapshot of the server's live in-memory state:

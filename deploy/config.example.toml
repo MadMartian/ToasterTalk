@@ -18,6 +18,14 @@ port        = 6669                            # [restart-only] MCP endpoint port
 log_level   = "info"                          # trace | debug | info | warn | error
 mgmt_socket = "/run/toaster-talk/mgmt.sock"   # [restart-only] Unix socket for toaster-talk-cli
 
+# Optional TLS. Set BOTH to serve HTTPS only (no plaintext, localhost included);
+# leave both unset for plain HTTP. PEM files, relative to this file's directory or
+# absolute, readable by the service account. The certificate must name every host
+# clients type into their URL. Renewed files are picked up on reload; turning TLS
+# on or off needs a restart. See README, "Enable TLS".
+# tls_cert = "server.crt"
+# tls_key  = "server.key"
+
 # REQUIRED. Path to the master secret file (relative to this config file's
 # directory, or absolute). The server refuses to start without it.
 # The file must contain a UTF-8 passphrase of 40–120 characters (after

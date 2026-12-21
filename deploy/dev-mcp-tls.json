@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ToasterTalkDev": {
+      "type": "sse",
+      "url": "https://localhost:6678/sse"
+    }
+  }
+}

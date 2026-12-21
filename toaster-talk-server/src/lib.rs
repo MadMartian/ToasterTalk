@@ -6,6 +6,7 @@ pub mod mgmt;
 pub mod rooms;
 pub mod server;
 pub mod state;
+pub mod tls;
 pub mod tools;
 pub mod ttl;
 

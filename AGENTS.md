@@ -9,17 +9,17 @@ This project uses Spec-Driven Development (SDD). Project documentation lives in 
 ### If you are exploring this project
 
 Read these files first:
-- `sdd/PRODUCT.md` — What this project is, why it exists, and the full vocabulary reference
-- `sdd/TDD.md` — Behavioural contract (132 rubrics across 15 functional areas). Read the table of contents first (~15 lines), then the sections relevant to your task.
+- [`sdd/PRODUCT.md`](sdd/PRODUCT.md) — What this project is, why it exists, and the full vocabulary reference
+- [`sdd/TDD.md`](sdd/TDD.md) — Behavioural contract (139 rubrics across 16 functional areas). Read the table of contents first (~15 lines), then the sections relevant to your task.
 
 ### If you are contributing to this project — or building, running, or testing it
 
 Read all of the above, plus:
-- `sdd/POLICY.md` — Development rules, build pipeline, logging requirements, and hard architectural constraints. You must follow these.
-- `sdd/TECH.md` — Architecture diagram, module responsibilities, state model, concurrency design. The map, not the field reference.
-- `sdd/SCHEMA.md` — Field-level contracts: the MCP tool API, the delivered-message object, the CLI↔server management protocol, token file formats, and the configuration schema. Read before constructing or changing anything that crosses one of those boundaries.
-- `sdd/ANTI-PATTERNS.md` — Lessons from non-obvious bugs. Read the table of contents (~10 lines) first, then load any entries relevant to your task.
-- `toaster-talk-server/tests/MANUAL-TEST.md` — Manual multi-agent integration suite (real transport, disconnect/reconnect, concurrency) that `cargo test` cannot express. Run it after any change touching session lifecycle, the inbox/receive slot, send-with-reply, the transport, or the TTL sweep (see POLICY.md).
+- [`sdd/POLICY.md`](sdd/POLICY.md) — Development rules, build pipeline, logging requirements, and hard architectural constraints. You must follow these.
+- [`sdd/TECH.md`](sdd/TECH.md) — Architecture diagram, module responsibilities, state model, concurrency design. The map, not the field reference.
+- [`sdd/SCHEMA.md`](sdd/SCHEMA.md) — Field-level contracts: the MCP tool API, the delivered-message object, the CLI↔server management protocol, token file formats, and the configuration schema. Read before constructing or changing anything that crosses one of those boundaries.
+- [`sdd/ANTI-PATTERNS.md`](sdd/ANTI-PATTERNS.md) — Lessons from non-obvious bugs. Read the table of contents (~10 lines) first, then load any entries relevant to your task.
+- [`toaster-talk-server/tests/MANUAL-TEST.md`](toaster-talk-server/tests/MANUAL-TEST.md) — Manual multi-agent integration suite (real transport, disconnect/reconnect, concurrency) that `cargo test` cannot express. Run it after any change touching session lifecycle, the inbox/receive slot, send-with-reply, the transport, or the TTL sweep (see [POLICY.md](sdd/POLICY.md)).
 
 ## Important: the two-step connect → join flow
 
@@ -37,5 +37,6 @@ Because `session_token` now grants access to every room your session belongs to 
 
 ### Additional documents (read when relevant)
 
-- `sdd/ISSUES.md` — Known unresolved issues (1 open). Read the table of contents first, then only the entries bearing on your task; consult it when investigating unexpected behaviour or before touching transport, auth, or receive.
-- `sdd/PLAN.broadcast.md` — Deferred design for broadcast and multi-consumer rooms. Read before adding any fanout or multi-recipient capability.
+- [`sdd/ISSUES.md`](sdd/ISSUES.md) — Known unresolved issues (2 open). Read the table of contents first, then only the entries bearing on your task; consult it when investigating unexpected behaviour or before touching transport, auth, or receive.
+- [`sdd/PLAN.tls-client-auth.md`](sdd/PLAN.tls-client-auth.md) — Deferred design for client certificate authentication. Read before changing how agents authenticate over TLS.
+- [`sdd/PLAN.broadcast.md`](sdd/PLAN.broadcast.md) — Deferred design for broadcast and multi-consumer rooms. Read before adding any fanout or multi-recipient capability.

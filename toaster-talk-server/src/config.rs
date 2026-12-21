@@ -28,6 +28,15 @@ impl std::fmt::Debug for MasterSecret {
     }
 }
 
+// ── TlsFiles ─────────────────────────────────────────────────────────────────
+
+/// The operator-supplied PEM pair that turns on TLS for the MCP listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
 // ── Defaults ────────────────────────────────────────────────────────────────
 
 const DEFAULT_BIND: &str = "127.0.0.1";
@@ -84,6 +93,9 @@ const MAX_MEMBER_IDLE_TTL_SECS: u64 = 86_400; // 24 hours
 pub struct Config {
     pub bind: String,
     pub port: u16,
+    /// `Some` serves HTTPS only; `None` serves plain HTTP. Which of the two is
+    /// restart-only; the paths and the files' contents reload live.
+    pub tls: Option<TlsFiles>,
     pub log_level: String,
     pub store_path: PathBuf,
     pub max_rooms: usize,
@@ -146,6 +158,10 @@ pub struct Config {
 struct FileConfig {
     bind: Option<String>,
     port: Option<u16>,
+    /// PEM certificate chain; relative to this config file's directory.
+    tls_cert: Option<String>,
+    /// PEM private key; relative to this config file's directory.
+    tls_key: Option<String>,
     log_level: Option<String>,
     rooms: Option<FileRoomsConfig>,
     messages: Option<FileMessagesConfig>,
@@ -345,6 +361,31 @@ impl Config {
             env_parse::<u16>("TOASTER_PORT")?,
             args.port,
         );
+        let config_dir = config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let tls_path = |env_key: &str, from_file: Option<String>| {
+            env_str(env_key)
+                .map(|v| expand(&v))
+                .or_else(|| from_file.map(|v| config_dir.join(expand(&v))))
+        };
+        let tls = match (
+            tls_path("TOASTER_TLS_CERT", file.tls_cert),
+            tls_path("TOASTER_TLS_KEY", file.tls_key),
+        ) {
+            (Some(cert), Some(key)) => Some(TlsFiles { cert, key }),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(Error::Config(
+                    "tls_cert is set but tls_key is not; set both to enable TLS, or neither".into(),
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(Error::Config(
+                    "tls_key is set but tls_cert is not; set both to enable TLS, or neither".into(),
+                ))
+            }
+        };
         let log_level = layer(
             DEFAULT_LOG_LEVEL.to_string(),
             file.log_level,
@@ -455,10 +496,7 @@ impl Config {
         } else if let Some(env_path) = env_str("TOASTER_MASTER_SECRET_FILE") {
             load_master_secret_file(std::path::Path::new(&env_path))?
         } else if let Some(ref rel_path) = file.master_secret_file {
-            let abs = config_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join(rel_path);
+            let abs = config_dir.join(rel_path);
             load_master_secret_file(&abs)?
         } else {
             return Err(Error::Config(
@@ -570,6 +608,7 @@ impl Config {
         let cfg = Config {
             bind,
             port,
+            tls,
             log_level,
             store_path,
             max_rooms,
@@ -596,6 +635,7 @@ impl Config {
         debug!(
             bind = %cfg.bind,
             port = cfg.port,
+            tls = ?cfg.tls,
             max_rooms = cfg.max_rooms,
             default_room_ttl_days = cfg.default_room_ttl_days,
             default_message_ttl_secs = cfg.default_message_ttl_secs,
@@ -619,8 +659,8 @@ impl Config {
     /// the running config unchanged — a malformed edit must never take down a live
     /// server.
     ///
-    /// Immutable-at-runtime fields — `bind`, `port`, `mgmt_socket`, `store_path`,
-    /// and `master_secret` — are either bound to a live OS resource (the TCP
+    /// Immutable-at-runtime fields — `bind`, `port`, whether TLS is on,
+    /// `mgmt_socket`, `store_path`, and `master_secret` — are either bound to a live OS resource (the TCP
     /// listener, the Unix mgmt socket, the open room store) or underpin every token
     /// already issued (`master_secret` is the HMAC key; rotating it would invalidate
     /// every live session and seat token). They cannot be honoured in-process, so a
@@ -640,6 +680,15 @@ impl Config {
                 "config reload: `port` change ignored — requires a full restart"
             );
             cfg.port = startup.port;
+        }
+        // Changed paths apply live; switching between HTTP and HTTPS cannot.
+        if cfg.tls.is_some() != startup.tls.is_some() {
+            warn!(
+                tls_at_startup = startup.tls.is_some(),
+                "config reload: enabling or disabling TLS (`tls_cert`/`tls_key`) ignored — \
+                 requires a full restart"
+            );
+            cfg.tls = startup.tls.clone();
         }
         if cfg.mgmt_socket != startup.mgmt_socket {
             warn!(old = %startup.mgmt_socket.display(), new = %cfg.mgmt_socket.display(),
@@ -1191,5 +1240,81 @@ mod tests {
         assert!(load_with_flap(None, &[("TOASTER_SEAT_FLAP_WINDOW_SECS", "3601")]).is_err());
         assert!(load_with_flap(None, &[("TOASTER_SEAT_FLAP_HOLD_DOWN_SECS", "0")]).is_err());
         assert!(load_with_flap(None, &[("TOASTER_SEAT_FLAP_HOLD_DOWN_SECS", "86401")]).is_err());
+    }
+
+    // ── tls_cert / tls_key (rubrics 8.14, 14.4) ───────────────────────────────
+
+    fn load_with_tls(dir: &std::path::Path, body: &str) -> Result<Config, Error> {
+        set_test_secret();
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, body).unwrap();
+        let args = CliArgs {
+            config: Some(config_path),
+            ..no_args()
+        };
+        let result = Config::load(&args);
+        clear_test_secret();
+        result
+    }
+
+    #[test]
+    fn test_tls_is_off_by_default_and_paths_resolve_against_config_dir() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+
+        assert_eq!(load_with_tls(dir.path(), "").unwrap().tls, None);
+
+        let cfg = load_with_tls(
+            dir.path(),
+            "tls_cert = \"server.crt\"\ntls_key = \"/abs/server.key\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.tls,
+            Some(TlsFiles {
+                cert: dir.path().join("server.crt"),
+                key: PathBuf::from("/abs/server.key"),
+            })
+        );
+    }
+
+    #[test]
+    fn test_half_configured_tls_is_fatal() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+        for (body, missing) in [
+            ("tls_cert = \"server.crt\"\n", "tls_key is not"),
+            ("tls_key = \"server.key\"\n", "tls_cert is not"),
+        ] {
+            let err = load_with_tls(dir.path(), body).unwrap_err().to_string();
+            assert!(err.contains(missing), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn test_reload_keeps_tls_mode_but_applies_new_paths() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+        let plain = load_with_tls(dir.path(), "").unwrap();
+        let secure =
+            load_with_tls(dir.path(), "tls_cert = \"a.crt\"\ntls_key = \"a.key\"\n").unwrap();
+
+        set_test_secret();
+        let args = CliArgs {
+            config: Some(dir.path().join("config.toml")),
+            ..no_args()
+        };
+        let write = |body: &str| std::fs::write(dir.path().join("config.toml"), body).unwrap();
+
+        write("tls_cert = \"b.crt\"\ntls_key = \"b.key\"\n");
+        let enabling = Config::reload(&plain, &args).unwrap();
+        let moving = Config::reload(&secure, &args).unwrap();
+        write("");
+        let disabling = Config::reload(&secure, &args).unwrap();
+        clear_test_secret();
+
+        assert_eq!(enabling.tls, None);
+        assert_eq!(moving.tls.unwrap().cert, dir.path().join("b.crt"));
+        assert_eq!(disabling.tls, secure.tls);
     }
 }

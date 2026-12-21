@@ -5,6 +5,7 @@ This is a living register of known problems, limitations, and deferred concerns.
 | ID | Issue | Severity |
 |----|-------|----------|
 | ISS-003 | Member disconnect is not reliably detectable | Low |
+| ISS-013 | A misplaced or misspelled config key is silently ignored | Medium |
 
 ## Closed issues
 
@@ -12,7 +13,6 @@ Accepted limitations: no fix is planned. Do not reopen without a new constraint.
 
 | ID | Issue |
 |----|-------|
-| CLSD-01 | No TLS; room tokens and session tokens are transmitted in plaintext |
 | CLSD-02 | Seat token revocation requires server-side deletion |
 | CLSD-03 | Master secret rotation invalidates all tokens with no migration path |
 | CLSD-04 | A send-with-reply reply can be orphaned if the recipient reconnects mid-wait |
@@ -35,16 +35,17 @@ The server can detect a member disconnect only while an active blocking tool cal
 
 ---
 
-## CLSD-01 — No TLS; room tokens and session tokens are transmitted in plaintext
+## ISS-013 — A misplaced or misspelled config key is silently ignored
 
-**Area**: Transport security
-**Status**: Closed (accepted limitation)
+**Area**: Configuration
+**Severity**: Medium (can disable TLS without notice)
+**Status**: Open
 
-The server currently speaks plain HTTP. Room tokens and session tokens are transmitted without encryption. On a trusted LAN or localhost this is acceptable for MVP, but any network path that traverses untrusted infrastructure exposes credentials to interception.
+`config.toml` parsing accepts unknown keys, at the top level and in `[rooms]`/`[messages]`. An optional setting that is misspelled, or written under the wrong table header, keeps its default with no diagnostic. For most keys that is a nuisance; for `tls_cert`/`tls_key` it means that when **both** are lost this way the server serves plaintext although the operator meant to enable TLS (one lost key is caught, since the pair is incomplete). The startup line `MCP server listening` reports `scheme`, which is the only tell.
 
-`session_token` is credential-grade: a captured token exposes every room the session belongs to (via `join`, given the attacker's own room/seat credential), not just one. A plaintext-transport capture is therefore a bigger prize, so any non-localhost deployment must put TLS in front of the listener.
-
-**Why it's closed**: accepted limitation. ToasterTalk is a local daemon for agents on one machine or a trusted LAN, and its value is a small, dependency-light server. In-process TLS would add certificate provisioning, renewal, and a TLS stack to every deployment to serve a case the operator does not run. Untrusted-network deployments are covered without project changes by a TLS-terminating reverse proxy (e.g. nginx, Caddy) or an SSH tunnel in front of the plain-HTTP listener. Reopen only if a deployment must expose the listener directly to an untrusted network.
+**Mitigation options**:
+- Reject unknown keys (`deny_unknown_fields`) — turns the mistake into a startup error, but existing configs carrying stray keys would stop starting.
+- Warn on unknown keys — compatible, but easy to miss.
 
 ---
 

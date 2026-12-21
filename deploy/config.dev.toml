@@ -8,7 +8,7 @@
 # See toaster-talk-server/tests/MANUAL-TEST.md for the workflow.
 
 bind        = "127.0.0.1"                       # localhost only — never expose the dev instance
-port        = 6678                              # dev port (TEMP: moved off 6668, which an ssh forward holds; prod is 6669)
+port        = 6678                              # dev port (prod is 6669)
 log_level   = "debug"                           # verbose: manual tests read the logs
 mgmt_socket = "/tmp/toaster-talk-dev/mgmt.sock"
 
@@ -33,6 +33,6 @@ member_idle_ttl_secs = 1800   # floor of the allowed range (30 min); non-seat me
 
 # Dead-seat reaper threshold. SHORT here (prod default is 24h) so MT-4 is testable
 # in ~seconds. A seat with no active receive, idle past this, is reaped (inbox
-# closed). 0 would disable it. The reaper sweep is LIVE on this branch — at 15s it
+# closed). 0 would disable it. At 15s it
 # reaps idle probe seats mid-scenario, so keep connect→first-use tight in MT-5/MT-6.
 seat_idle_ttl_secs   = 15

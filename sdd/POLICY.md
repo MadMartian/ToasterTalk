@@ -38,7 +38,7 @@ Some behaviors — the real MCP transport, client disconnect / reconnect (supers
 
 - **Run the manual suite after any change touching**: session lifecycle (connect / supersede / evict), the inbox or receive slot, send-with-reply, the HTTP/SSE transport, or the TTL sweep. A change limited to config parsing, documentation, or a leaf that none of those depend on does not require it.
 - Each scenario asserts against a documented operator-`dump` signature. **Dump-verify every concurrency step before reading its outcome** — an unverified interleaving is not a result (ANTI-PATTERNS #13).
-- The dev instance is fully isolated from production (port 6668 vs 6669, ephemeral state, per-invocation MCP registration); the suite must never touch a production room.
+- The dev instance is fully isolated from production (port 6678 vs 6669, ephemeral state, per-invocation MCP registration); the suite must never touch a production room.
 
 ## Input and output sanitization
 
@@ -74,6 +74,9 @@ Some behaviors — the real MCP transport, client disconnect / reconnect (supers
 |---|---|
 | `tokio` | Async runtime, timers, channels |
 | `axum` | HTTP server, `/mcp` endpoint |
+| `tokio-rustls` | TLS for the MCP listener (`ring` provider: no extra C toolchain beyond a compiler; PEM loading via re-exported `rustls-pki-types`) |
+| `rcgen` (dev only) | Generates throwaway certificates for TLS tests, so no expiring fixtures are committed |
+| `reqwest` (dev only) | HTTPS client that drives the real server binary in TLS tests |
 | `rmcp` | MCP JSON-RPC framing and tool dispatch |
 | `serde` + `serde_json` | Serialization — MCP messages only (JSON-RPC protocol-bound) |
 | `serde_yml` | Serialization — room store (`rooms.yaml`) |

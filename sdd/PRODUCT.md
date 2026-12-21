@@ -121,5 +121,5 @@ The server enforces a maximum number of active rooms (default: 50). Creation is 
 
 - **Not a general-purpose message broker.** No topics, fanout, or message durability. See `PLAN.broadcast.md` for the deferred broadcast/multi-consumer design.
 - **Messages are not persistent.** Message queues live in memory only and do not survive server restarts. Rooms and their tokens do survive restarts — only the in-flight messages are lost.
-- **Not a public service.** Designed for trusted network use. Room tokens are the only auth layer — deploy behind a firewall or VPN if exposed beyond localhost.
+- **Not a public service.** Designed for trusted network use. Room and seat tokens are the only auth layer. Optional TLS encrypts traffic but does not authenticate clients — deploy behind a firewall or VPN if exposed beyond localhost.
 - **Not multi-consumer.** Each message is delivered to exactly one recipient. Multi-consumer delivery is part of the broadcast plan.

@@ -1,6 +1,10 @@
 use arc_swap::ArcSwap;
 use clap::Parser;
-use std::sync::Arc;
+use std::{
+    future::{Future, IntoFuture},
+    pin::Pin,
+    sync::Arc,
+};
 use toaster_talk_server::{
     config::{CliArgs, Config},
     http_transport::map_session_401_to_404,
@@ -8,6 +12,7 @@ use toaster_talk_server::{
     rooms::RoomStore,
     server::ToasterServer,
     state::AppState,
+    tls::{ServerCertificate, TlsListener},
     ttl,
 };
 use tokio::sync::{mpsc, oneshot, RwLock};
@@ -42,6 +47,7 @@ async fn apply_reload<H>(
     startup: &Config,
     live: &ArcSwap<Config>,
     store: &RwLock<RoomStore>,
+    certificate: Option<&ServerCertificate>,
     log_reload: &H,
 ) where
     H: Fn(EnvFilter),
@@ -55,6 +61,17 @@ async fn apply_reload<H>(
         }
         Err(e) => {
             error!(error = %e, "configuration reload failed — keeping previous config");
+        }
+    }
+
+    // Read from the live config, so a renewed certificate is picked up even when
+    // the config edit above was rejected.
+    if let (Some(certificate), Some(files)) = (certificate, live.load().tls.as_ref()) {
+        match certificate.reload(files) {
+            Ok(()) => info!(cert = %files.cert.display(), "TLS certificate reloaded"),
+            Err(e) => {
+                error!(error = %e, "TLS certificate reload failed — keeping previous certificate");
+            }
         }
     }
 
@@ -78,6 +95,7 @@ async fn run_sighup_reloader<H>(
     startup: Arc<Config>,
     live: Arc<ArcSwap<Config>>,
     store: Arc<RwLock<RoomStore>>,
+    certificate: Option<Arc<ServerCertificate>>,
     log_reload: H,
 ) where
     H: Fn(EnvFilter),
@@ -96,7 +114,15 @@ async fn run_sighup_reloader<H>(
 
     while hangups.recv().await.is_some() {
         info!("SIGHUP received — reloading configuration");
-        apply_reload(&args, &startup, &live, &store, &log_reload).await;
+        apply_reload(
+            &args,
+            &startup,
+            &live,
+            &store,
+            certificate.as_deref(),
+            &log_reload,
+        )
+        .await;
     }
 }
 
@@ -111,6 +137,7 @@ async fn run_command_reloader<H>(
     live: Arc<ArcSwap<Config>>,
     store: Arc<RwLock<RoomStore>>,
     mut triggers: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    certificate: Option<Arc<ServerCertificate>>,
     log_reload: H,
 ) where
     H: Fn(EnvFilter),
@@ -118,7 +145,15 @@ async fn run_command_reloader<H>(
     info!("mgmt RELOAD command armed");
     while let Some(ack) = triggers.recv().await {
         info!("RELOAD command received — reloading configuration");
-        apply_reload(&args, &startup, &live, &store, &log_reload).await;
+        apply_reload(
+            &args,
+            &startup,
+            &live,
+            &store,
+            certificate.as_deref(),
+            &log_reload,
+        )
+        .await;
         let _ = ack.send(());
     }
 }
@@ -170,6 +205,22 @@ async fn run(shutdown_signal: impl std::future::Future<Output = ()> + Send + 'st
         }
     };
 
+    // ── TLS certificate ───────────────────────────────────────────────────────
+    // Loaded before anything listens: an unusable pair is fatal, never a reason
+    // to serve plaintext.
+    let certificate = match startup
+        .tls
+        .as_ref()
+        .map(ServerCertificate::load)
+        .transpose()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            error!(error = %e, "failed to load TLS certificate");
+            std::process::exit(1);
+        }
+    };
+
     // ── In-memory state ───────────────────────────────────────────────────────
     let app = AppState::new();
 
@@ -184,6 +235,7 @@ async fn run(shutdown_signal: impl std::future::Future<Output = ()> + Send + 'st
                 startup.clone(),
                 live.clone(),
                 store.clone(),
+                certificate.clone(),
                 move |filter| {
                     let _ = reload_handle.modify(|f| *f = filter);
                 },
@@ -196,6 +248,7 @@ async fn run(shutdown_signal: impl std::future::Future<Output = ()> + Send + 'st
             live.clone(),
             store.clone(),
             reload_rx,
+            certificate.clone(),
             move |filter| {
                 let _ = reload_handle.modify(|f| *f = filter);
             },
@@ -291,10 +344,43 @@ async fn run(shutdown_signal: impl std::future::Future<Output = ()> + Send + 'st
         }
     };
 
-    info!(addr = %bind_addr, streamable_http = "/mcp", sse = "/sse", "MCP server listening");
+    let scheme = if certificate.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let server: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match certificate {
+        Some(certificate) => {
+            let tls = match TlsListener::new(listener, certificate) {
+                Ok(tls) => tls,
+                Err(e) => {
+                    error!(error = %e, "failed to start TLS listener");
+                    std::process::exit(1);
+                }
+            };
+            Box::pin(
+                axum::serve(tls, router)
+                    .with_graceful_shutdown(shutdown_signal)
+                    .into_future(),
+            )
+        }
+        None => Box::pin(
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown_signal)
+                .into_future(),
+        ),
+    };
+
+    info!(
+        addr = %bind_addr,
+        scheme,
+        streamable_http = "/mcp",
+        sse = "/sse",
+        "MCP server listening"
+    );
 
     tokio::select! {
-        result = axum::serve(listener, router).with_graceful_shutdown(shutdown_signal) => {
+        result = server => {
             if let Err(e) = result {
                 error!(error = %e, "MCP server error");
                 std::process::exit(1);

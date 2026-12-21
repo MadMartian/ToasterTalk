@@ -19,7 +19,7 @@ the HTTP/SSE transport, or the TTL sweep.** See POLICY.md (build pipeline).
 
 | | Production (Unix) | Production (Windows) | Dev (this suite) |
 |---|---|---|---|
-| Port | 6669 | 6669 | **6668** |
+| Port | 6669 | 6669 | **6678** |
 | Launch | systemd | Windows service (`deploy/install.ps1`) | `make dev-up` (from the repo) |
 | State | `/var/lib`, `/run` | `%ProgramData%\ToasterTalk` | `/tmp/toaster-talk-dev/`, `target/dev-instance/` (ephemeral / gitignored) |
 | Scratch files | n/a | n/a | `target/dev-instance/scratch/` — any transient file the orchestrator or a probe writes goes here, never the repo root; created by `dev-up`, wiped by `dev-down` |
@@ -32,7 +32,7 @@ without either can still exercise the server directly (build, run
 `toaster-talk-server.exe --config <path>`, drive it with `toaster-talk-cli.exe`)
 without this suite's automated orchestration.
 
-The dev MCP server (`ToasterTalkDev → http://localhost:6668/sse`) is **deliberately
+The dev MCP server (`ToasterTalkDev → http://localhost:6678/sse`) is **deliberately
 not** in `.mcp.json`, so no ordinary session — including the one you develop in —
 ever loads it or has to reconnect a stale endpoint. The test session is launched
 with `--mcp-config deploy/dev-mcp.json --strict-mcp-config`, so it sees **only** the
@@ -43,12 +43,15 @@ dev server (not even prod ToasterTalk). Isolation is enforced in both directions
 ## Running the suite
 
 ```sh
-make dev-up        # build + boot the isolated :6668 instance, wait for ready
+make dev-up        # build + boot the isolated :6678 instance, wait for ready
 make manual-test   # launch the strict-config orchestrator session (runs, then dev-down)
 # ...or drive it yourself:
 claude --mcp-config deploy/dev-mcp.json --strict-mcp-config \
        --append-system-prompt-file toaster-talk-server/tests/orchestrator-brief.md
 make dev-down      # stop instance, wipe dev state (master.key retained)
+
+# Over TLS (self-signed, trusted by the test session) — run after transport changes
+make manual-test TLS=1
 ```
 
 **Headless (`make manual-test`) is the primary mode** — it runs unattended so you can
@@ -162,11 +165,9 @@ member stays registered between turns).
 
 ## Scenarios
 
-Each scenario records the **current** result (today's behavior) and the **target**
-result (after the corresponding fix). As fixes land, flip current→target and this
-file doubles as the fix-tracking checklist.
+Each scenario records the **expected** result. A different outcome is a regression.
 
-### MT-1 — Reconnect drops queued messages  *(defect #3)*
+### MT-1 — Reconnect drops queued messages
 
 **Purpose:** a message queued for a member must not vanish when that member reconnects.
 
@@ -188,10 +189,9 @@ invariants: "OK: all invariants satisfied"
 ```
 | | Result |
 |---|---|
-| **Current (pre-fix)** | Step 6 receive returns **NONE** — `PROBE-TEST` silently dropped. Clean dump. |
-| **Target (post-fix)** | Step 6 receive returns **`PROBE-TEST`** (queue transferred across reconnect). |
+| **Expected** | Step 6 receive returns **`PROBE-TEST`** (queue transferred across reconnect). |
 
-### MT-2 — Send-with-reply survives recipient supersede  *(escape-hatch guard)*
+### MT-2 — Send-with-reply survives recipient supersede
 
 **Purpose:** a sender parked in send-with-reply must be unblocked *promptly* (not hang
 the full window) if the recipient reconnects/evicts mid-wait.
@@ -199,17 +199,17 @@ the full window) if the recipient reconnects/evicts mid-wait.
 **Steps:**
 1. probe_a `send` to probe_b with `await_reply_secs=60` (parks).
 2. **Dump-verify** probe_a `receive_active: true` AND probe_b `queue_depth: 1` (parked + request delivered).
-3. probe_b **reconnects** (supersede) — **dump-verify** probe_b session changed while probe_a still `receive_active: true`.
+3. probe_b **reconnects** (supersede) — **dump-verify** probe_b session changed. probe_a returns at the moment of the supersede, so do not expect it to still be parked.
 4. Observe probe_a's return.
 
 | | Result |
 |---|---|
-| **Current & target** | probe_a returns **`recipient 'probe_b' was evicted during the send; message not delivered`** promptly (well under 60s). Guards regression of the `recipient_inbox.closed()` race. |
+| **Expected** | probe_a returns **`recipient 'probe_b' was evicted during the send; message not delivered`** promptly (well under 60s). Guards regression of the `recipient_inbox.closed()` race. |
 
-Note: the request message is also dropped and the sender must retry — this is the AX
-seam that motivates the reconnect queue-transfer (MT-1 fix).
+Note: the request itself is carried into probe_b's new inbox, despite the error's
+"message not delivered", so a sender that retries duplicates it.
 
-### MT-3 — Invariant fidelity under live send-with-reply  *(diagnostic defect)*
+### MT-3 — Invariant fidelity under live send-with-reply
 
 **Purpose:** the dump's `!receive_active && arc_strong_count > 1` invariant must not
 cry wolf during healthy in-flight traffic.
@@ -229,10 +229,9 @@ completes (arc → 1).
 
 | | Result |
 |---|---|
-| **Current (pre-fix)** | False WARN emitted during every healthy send-with-reply to a non-receiving member. |
-| **Target (post-fix)** | No warning during healthy send-with-reply — warn only on **persistence** across ≥N sweeps, or account for known in-flight senders. |
+| **Expected** | No warning during a healthy send-with-reply: the in-flight sender shows up in `reply_waiters` and is accounted for. |
 
-### MT-4 — Dead-seat reaper  *(defect #1 — requires the reaper fix)*
+### MT-4 — Dead-seat reaper
 
 **Purpose:** a seat whose client died is reaped so it stops black-holing messages.
 Requires `seat_idle_ttl_secs` set (dev config uses 15s) **and** the reaper sweep logic.
@@ -245,10 +244,9 @@ Requires `seat_idle_ttl_secs` set (dev config uses 15s) **and** the reaper sweep
 
 | | Result |
 |---|---|
-| **Post-fix — FULLY CONFIRMED (2026-07-17)** | Reaping: idle seats past `seat_idle_ttl_secs` are reaped — `member evicted ... reason=seat idle TTL expired (dead seat reaped)` (dev.log). Step 4: a `send` to the already-reaped seat returns **`MemberNotFound`** — `error: member not found in room: probe_b` (dev.log response id=4, is_error=true), because reaping *removes* the member from the room. Note this is **not** `RecipientEvicted`: that error only arises in the close-*race* (a send that captured the recipient inbox before the reap closed it). Both are honest "recipient is gone" fail-closed signals — neither black-holes. |
-| **Prior (pre-fix)** | probe_b **never reaped** (seats exempt); step 4 black-holed / eventually timed out. |
+| **Expected** | Reaping: idle seats past `seat_idle_ttl_secs` are reaped — `member evicted ... reason=seat idle TTL expired (dead seat reaped)` (dev.log). Step 4: a `send` to the already-reaped seat returns **`MemberNotFound`** — `error: member not found in room: probe_b` (dev.log response id=4, is_error=true), because reaping *removes* the member from the room. Note this is **not** `RecipientEvicted`: that error only arises in the close-*race* (a send that captured the recipient inbox before the reap closed it). Both are honest "recipient is gone" fail-closed signals — neither black-holes. |
 
-### MT-5 — A preempted receive reports `preempted`  *(status-fidelity fix — VERIFIED 2026-07-17)*
+### MT-5 — A preempted receive reports `preempted`
 
 **Purpose:** there is only **one** receive slot per inbox, so a second blocking waiter
 preempts (aborts) the first. The preempted call returns an empty batch — and it must
@@ -287,15 +285,14 @@ expired). Ground-truth oracle is the server log, not just the dump — look for
 
 | | Result |
 |---|---|
-| **Current (pre-fix)** | The preempted call returned a bare `messages: []` with **no** `timeout` line (the `None` variant is not rendered) — indistinguishable from a real empty delivery. |
-| **Target (post-fix) — CONFIRMED** | The preempted call returns `timeout: preempted` (empty); the survivor returns `elapsed`. Verified on the wire: two independent events returned `timeout: preempted\nmessages: []` (dev.log response ids 13 & 24, 2026-07-17). |
+| **Expected** | The preempted call returns `timeout: preempted` (empty); the survivor returns `elapsed`. |
 
 **Timing caveat:** the dev dead-seat reaper (`seat_idle_ttl_secs = 15`) evicts an idle
 seat ~15 s after connect. Keep connect→park→preempt back-to-back; orchestrator thinking
 latency between steps alone can blow the window and yield `invalid or expired session
 token` instead of a clean preempt.
 
-### MT-6 — Fire-and-forget `send` must NOT drain the sender's own inbox  *(implicit receive-on-send blackhole — REPRODUCED then FIXED 2026-07-17)*
+### MT-6 — Fire-and-forget `send` must NOT drain the sender's own inbox
 
 **Purpose:** guard the fix for the real message-loss path. The prior behavior (rubric
 2.3, "implicit receive-on-send") had a fire-and-forget `send` drain the *sender's own*
@@ -314,15 +311,13 @@ one-way (rubric 2.3 rewritten), and mail is delivered only via `receive`.
    including any `messages:` block and its count.
 5. probe_b then calls `receive` (`timeout_secs=3`). Report its result verbatim.
 
-**Dump-verify (post-fix):** after step 4, probe_b `queue_depth == 1` — the send did
-**not** drain the inbox; it drops to 0 only after step 5's `receive`. (Pre-fix it went
-to 0 at step 4.) Because the dev reaper evicts an idle seat in ~15 s, keep steps 2/4/5
+**Dump-verify:** after step 4, probe_b `queue_depth == 1` — the send did
+**not** drain the inbox; it drops to 0 only after step 5's `receive`. Because the dev reaper evicts an idle seat in ~15 s, keep steps 2/4/5
 tight — probe_b's own `send` must land inside its 15 s window or it is reaped first.
 
 | | Result |
 |---|---|
-| **Prior (pre-fix) — was CONFIRMED** | Step 4's `send` response contained **MSG-INBOUND** (`message_count=1`); step 5 `receive` returned **empty** — blackholed if the send response was ignored. Server-log proof (dev.log, 2026-07-17 16:05:29): `implicit receive-on-send: delivering waiting message ... from=probe_a`, then `messages returned to sender in send response sender=probe_b message_count=1`. |
-| **Target (post-fix) — decided: DROP the drain** | Step 4's `send` response contains **no** `messages:` block (fire-and-forget is one-way); step 5 `receive` returns **MSG-INBOUND**. Covered by the unit-level regression `test_fire_and_forget_is_one_way` (integration.rs → TDD 2.3); this manual scenario additionally checks it over the real transport. |
+| **Expected** | Step 4's `send` response contains **no** `messages:` block (fire-and-forget is one-way); step 5 `receive` returns **MSG-INBOUND**. Covered by the unit-level regression `test_fire_and_forget_is_one_way` (integration.rs → TDD 2.3); this manual scenario additionally checks it over the real transport. |
 
 ### MT-7 — connect/join split: join is the only path to a room membership, and `old_session_token` never carries one over
 
@@ -362,7 +357,7 @@ the blind spot ANTI-PATTERNS #5/#7/#9 flag for `cargo test`.
 
 | | Result |
 |---|---|
-| **Target** | Steps 2 and 7 both report a clear "join first" style error, never a silent empty receive indistinguishable from an idle inbox; step 6's dump shows the old session and its room membership both fully gone. |
+| **Expected** | Steps 2 and 7 both report a clear "join first" style error, never a silent empty receive indistinguishable from an idle inbox; step 6's dump shows the old session and its room membership both fully gone. |
 
 ### MT-8 — Cross-room eviction isolation: one room's eviction never touches another (TDD 10.21 / 10.22)
 
@@ -406,7 +401,7 @@ probe_a in it (`$DEV addmb devroom2 probe_a`) in addition to its existing
 
 | | Result |
 |---|---|
-| **Target** | All three assertions hold: room A eviction is invisible to room B's traffic, the session survives, and a subsequent request naming the evicted room gets `NotConnectedToRoom` rather than a confusing `Superseded` or a hang. |
+| **Expected** | All three assertions hold: room A eviction is invisible to room B's traffic, the session survives, and a subsequent request naming the evicted room gets `NotConnectedToRoom` rather than a confusing `Superseded` or a hang. |
 
 ### MT-9 — Partial eviction does not abort a live parked wait (TDD 10.10 / 10.10b)
 
@@ -449,9 +444,9 @@ untouched.
 
 | | Result |
 |---|---|
-| **Target** | Step 4 shows the wait still live right after the partial eviction; step 6 delivers the surviving room's message well inside the timeout, confirming the wait was never preempted. |
+| **Expected** | Step 4 shows the wait still live right after the partial eviction; step 6 delivers the surviving room's message well inside the timeout, confirming the wait was never preempted. |
 
-### MT-10 — `leave` over the real MCP transport (TDD 1c)  *(VERIFIED 2026-09-14)*
+### MT-10 — `leave` over the real MCP transport (TDD 1c)
 
 **Purpose:** `leave` is dispatched through `rmcp`'s tool router like any other
 tool — `cargo test`'s in-process handler calls never touch that dispatch path
@@ -498,7 +493,7 @@ individually — the first run of this scenario hit exactly this and produced a 
 
 | | Result |
 |---|---|
-| **Target** | `leave` behaves identically to the CLI's `kckm` for partial vs. last-membership teardown, verified over the real transport and confirmed by dump rather than assumption. |
+| **Expected** | `leave` behaves identically to the CLI's `kckm` for partial vs. last-membership teardown, verified over the real transport and confirmed by dump rather than assumption. |
 | **CONFIRMED 2026-09-14** | All steps passed as documented: step 2 returned `{room: "devroom", member_name: "probe_a"}`; step 4's `members devroom2` confirmed the surviving membership and session were untouched; step 5 returned `{room: "devroom2", member_name: "probe_a"}`; step 7 failed with an invalid/expired session token; the immediate CLI `dump` showed `sessions: []`, `session_map_size: 0`, and `"OK: all invariants satisfied"`. |
 
 ---
@@ -506,5 +501,5 @@ individually — the first run of this scenario hit exactly this and produced a 
 ## Cleanup
 
 `make dev-down` stops the instance and wipes `/tmp/toaster-talk-dev/` and the dev
-token dir. Always run it — a lingering dev instance on :6668 is harmless but untidy.
+token dir. Always run it — a lingering dev instance on :6678 is harmless but untidy.
 Delete stray probe seats mid-run with `$DEV delmb devroom <member>`.

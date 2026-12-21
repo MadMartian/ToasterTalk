@@ -6,7 +6,7 @@ of truth for scenarios, expected dump signatures, and the probe brief template.
 
 ## Environment (already set up for you)
 - You are in a `--strict-mcp-config` session: the ONLY MCP server you see is
-  `ToasterTalkDev` (http://localhost:6678/sse). Prod is unreachable by design.
+  `ToasterTalkDev` (`localhost:6678/sse`, over `http` or, for a `TLS=1` run, `https`). Prod is unreachable by design.
 - The dev instance is (or should be) running via `make dev-up`. Verify with
   `make dev-status`; if down, run `make dev-up` and wait for "UP on :6678".
 - Dev CLI (management): `target/release/toaster-talk-cli --socket
@@ -34,8 +34,7 @@ of truth for scenarios, expected dump signatures, and the probe brief template.
    step whose interleaving you did not confirm is not a result — re-run it.
 3. Provision what each scenario needs (`addrm devroom`, `addmb devroom probe_a`,
    etc.). Keep all traffic between your own `probe_*` members.
-4. For each scenario, report **PASS/FAIL against the documented `current` signature**
-   (or `target`, if the corresponding fix has landed — state which you are checking).
+4. For each scenario, report **PASS/FAIL against the documented expected signature**.
    Quote the actual dump fields and tool results you observed.
 5. Be rigorous and skeptical: if a result surprises you, suspect your timing first
    (see MT-2's history) and re-verify before reporting it as a finding.

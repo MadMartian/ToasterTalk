@@ -23,6 +23,7 @@ pub fn test_config() -> Config {
     Config {
         bind: "127.0.0.1".into(),
         port: 0,
+        tls: None,
         log_level: "error".into(),
         store_path: PathBuf::from("/tmp/rooms-test.yaml"),
         max_rooms: TEST_MAX_ROOMS,

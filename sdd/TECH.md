@@ -7,7 +7,7 @@ Diagram source: [architecture.puml](architecture.puml) — render with PlantUML 
 **MCP protocol**: Dual transport on a single port — Streamable HTTP (`POST /mcp`, MCP 2025-03-26) and Classic SSE (`GET /sse` + `POST /message`, MCP 2024-11-05). Platform-independent — this half of the server is identical on every host.
 **Mgmt protocol**: a local IPC transport, one connection per operation, inline text commands. Linux uses a Unix domain socket (`SOCK_STREAM`) at `/run/toaster-talk/mgmt.sock` (configurable), mode `0660`, directory `0750`, group `operator` — no `sudo` required for group members. macOS uses `/usr/local/var/run/toaster-talk/mgmt.sock`, a persistent parent because launchd has no `RuntimeDirectory=` equivalent; the root-owned daemon makes the socket `root:wheel`, so the CLI requires `sudo`. Windows uses a named pipe at `\\.\pipe\toaster-talk` (configurable), DACL-restricted to the pipe's creator-owner and built-in Administrators — the equivalent operator-only gate, enforced by the OS rather than a Unix group. `mgmt.rs::run_mgmt_listener` and `handle_connection` are `#[cfg(unix)]`/`#[cfg(windows)]`-gated at the bind/accept/connect sites only; the request/response protocol logic is one code path, generic over `AsyncRead + AsyncWrite`. See [CLI ↔ server management protocol](#cli--server-management-protocol) below.
 **Auth**: Room tokens are HMAC-SHA256(master_secret, room_name), base64-encoded. Seat tokens are HMAC-SHA256(master_secret, room_name || '\0' || member_name), base64-encoded. Both are deterministic given the server master secret and name inputs — the server recomputes and compares rather than storing raw token values. Session tokens are 32-byte random hex strings issued per connection and regenerated on every new `connect` call. Session lookups use `ct_str_eq` (constant-time string comparison) after the `HashMap` lookup as defense-in-depth, consistent with room and reconnect token handling. All log events include a `session` structured field (8-char token prefix) to correlate log lines without exposing the full token.
-**TLS**: HTTPS is not required for the initial MVP. It is recommended for deployments exposed beyond localhost; see ISSUES.md.
+**TLS**: Opt-in and in-process. With `tls_cert`/`tls_key` configured the MCP port speaks only HTTPS (both transports, loopback included); without them it speaks plain HTTP. It provides encryption in transit and server identity, not client authentication. The mgmt transport is local IPC and is never wrapped.
 
 ## Third-party components
 
@@ -17,6 +17,7 @@ Diagram source: [architecture.puml](architecture.puml) — render with PlantUML 
 |---|---|
 | `tokio` (full features) | Async runtime; drives all I/O and timer tasks |
 | `axum` | HTTP server framework; handles `/mcp` endpoint routing |
+| `tokio-rustls` (`ring` provider) | TLS termination for the MCP listener, including PEM loading through its re-exported `rustls` |
 | `rmcp` | Official Rust MCP SDK; provides JSON-RPC 2.0 framing, tool dispatch, and MCP type definitions |
 | `serde` + `serde_json` | Serialization for MCP messages and tool arguments (JSON-RPC protocol-bound) |
 | `serde_yml` | Serialization for the room store (`rooms.yaml`) |
@@ -56,7 +57,7 @@ The server exposes two MCP transports on the same TCP port, both backed by the s
 - Used by Junie (JetBrains) and any host implementing the older spec.
 - Agent opens a persistent `GET /sse` event stream. Each tool invocation is a `POST /message` which returns `202 Accepted` immediately; the tool result arrives later as an SSE event on the open stream. Because the POST completes instantly, the host HTTP client never imposes a wall-clock timeout on long-running tools — fully enabling the long-poll pattern without restriction.
 
-Both transports use the same `rmcp` `ServerHandler` implementation. The `axum` router merges both services under one `TcpListener`.
+Both transports use the same `rmcp` `ServerHandler` implementation. The `axum` router merges both services under one listener: a plain `TcpListener`, or `tls.rs`'s `TlsListener` when TLS is configured.
 
 ### CLI ↔ server management protocol
 
@@ -88,7 +89,7 @@ For the exact 2-line / 3-line file layouts and the filename-derivation rules, se
 
 ### MCP client configuration
 
-Both transports are registered by URL against the same server process on the same port: streamable-HTTP hosts (Claude Code, Kiro) use `http://<host>:6669/mcp`; classic-SSE hosts (Junie) use `http://<host>:6669/sse`. See README §3 for the per-host client-config JSON and the `X-Host-Cap-Secs` header.
+Both transports are registered by URL against the same server process on the same port: streamable-HTTP hosts (Claude Code, Kiro) use `http://<host>:6669/mcp`; classic-SSE hosts (Junie) use `http://<host>:6669/sse` (`https://` when TLS is configured). See README §3 for the per-host client-config JSON and the `X-Host-Cap-Secs` header.
 
 ## MCP tools
 
@@ -121,6 +122,7 @@ For full parameter lists, response fields, and the delivered-message object, see
 |---|---|
 | `src/main.rs` | Entry point; loads config into the live `Arc<ArcSwap<Config>>` cell; starts dual-transport axum server (`/mcp` + `/sse`), management listener, TTL sweeper, and both reloaders (`run_sighup_reloader`, Unix only; `run_command_reloader`, every platform, backing the mgmt `RELOAD` command). The server body is factored into `run(shutdown_signal)`, driven directly by a plain `#[tokio::main]` on Unix and, on Windows, by the `windows_service_support` submodule — which registers as a native service when launched by the Service Control Manager (mapping `Stop`/`Shutdown` to `run`'s graceful-shutdown future) and transparently falls back to running `run` as a plain console process otherwise (`cargo run`, a manual invocation, a debug session) |
 | `src/config.rs` | `Config` struct; TOML deserialization; merge logic (file → env → CLI, last wins); `Config::reload` — re-resolves config for a live reload, retaining restart-only fields and warning on any attempt to change them; platform-conditional defaults for `mgmt_socket`/`store_path`/config path (`/etc`, `/var/lib`, and `/run` on Linux; `/etc`, `/var/lib`, and `/usr/local/var/run` on macOS; `%ProgramData%\ToasterTalk`, `\\.\pipe\toaster-talk` on Windows) and `home_dir()` via `std::env::home_dir()` (`$HOME` / `%USERPROFILE%`) |
+| `src/tls.rs` | `ServerCertificate` — the loaded PEM pair, replaceable on reload; `TlsListener` — the listener `axum::serve` takes when TLS is on, running each handshake in its own task off the accept loop |
 | `src/server.rs` | `ToasterServer` handler; wires `rmcp` tool dispatch to handler functions; shared by both transports |
 | `src/rooms.rs` | `RoomStore` — persisted room definitions; load/save to disk; room creation, deletion, token verification; `RoomStore::reload` — re-reads `rooms.yaml` for a live `SIGHUP` reload, erroring (not falling back to empty) on a missing/corrupt file |
 | `src/state.rs` | `AppState` — in-memory agent registrations and message queues; references `RoomStore`; `room_membership_mut` / `check_room_membership` — shared session→room lookup chain used by `join`, `send`, `receive`, and `members` |
@@ -254,7 +256,7 @@ A subset of fields is **restart-only** — each is bound to a live OS resource o
 
 | Reloadable in place | Restart-only |
 |---------------------|--------------|
-| `log_level`, all `[rooms]` limits/TTLs, all `[messages]` knobs (message/idle TTLs, sweep interval, timeouts, inbox cap) | `bind`, `port`, `mgmt_socket`, `[rooms].store_path` (the *path*), `master_secret_file` |
+| `log_level`, `tls_cert`/`tls_key` paths and file contents, all `[rooms]` limits/TTLs, all `[messages]` knobs (message/idle TTLs, sweep interval, timeouts, inbox cap) | `bind`, `port`, whether TLS is on, `mgmt_socket`, `[rooms].store_path` (the *path*), `master_secret_file` |
 
 `master_secret` is restart-only by necessity: rotating it in-process would invalidate every live session and seat token. (`RUST_LOG`, if set in the environment, continues to win over `log_level` across reloads — it is fixed for the process lifetime.)
 
