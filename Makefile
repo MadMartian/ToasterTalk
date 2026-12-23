@@ -48,6 +48,7 @@ dev-up: build
 ifdef TLS
 	@test -s $(DEV_CERT) || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
 		-nodes -days 365 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" \
+		-addext "basicConstraints=critical,CA:FALSE" \
 		-keyout $(DEV_KEY) -out $(DEV_CERT)
 endif
 	@$(DEV_SERVER_ENV) nohup target/release/toaster-talk-server --config deploy/config.dev.toml \

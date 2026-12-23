@@ -221,12 +221,15 @@ Add the server using the SSE URL (classic SSE transport avoids Junie's hard HTTP
 Out of the box the daemon speaks plain HTTP, so tokens and message bodies cross the
 network in the clear. To encrypt them, give it a PEM certificate and key. A
 self-signed pair will do — list **every name clients will type** (`localhost`
-included, if local agents use it):
+included, if local agents use it). Keep the `CA:FALSE` line: `openssl req -x509`
+marks certificates as CAs by default, and Grok Build refuses to connect to a server
+presenting one (`CaUsedAsEndEntity`):
 
 ```bash
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
   -subj "/CN=toaster-talk" \
   -addext "subjectAltName=DNS:localhost,DNS:myhost.example.com,IP:127.0.0.1" \
+  -addext "basicConstraints=critical,CA:FALSE" \
   -keyout server.key -out server.crt
 
 # Linux service: the key must be readable by the service account
