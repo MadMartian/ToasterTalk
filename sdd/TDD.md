@@ -13,9 +13,9 @@
 | 7 | Auth and isolation | 7.1 – 7.2   |
 | 8 | Configuration | 8.1 – 8.20  |
 | 9 | Error handling | 9.1 – 9.7   |
-| 10 | Room Management & Member Lifecycle | 10.1 – 10.27, 10.10b, 10.13b |
+| 10 | Room Management & Member Lifecycle | 10.1 – 10.30, 10.10b, 10.13b |
 | 11 | Room & Member Name Validation | 11.1, 11.1b, 11.2, 11.3 |
-| 12 | Seat Tokens | 12.1 – 12.7 |
+| 12 | Seat Tokens | 12.1 – 12.8 |
 | 13 | Diagnostics | 13.1 – 13.13 |
 | 14 | Transport Encryption | 14.1 – 14.7 |
 
@@ -653,6 +653,22 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **Then** the room is replaced: its room token is unchanged (and its token file reused), but all of its seats are dropped so their seat tokens no longer authenticate, its created and expiry timestamps are reset to the new TTL, and its connected members are evicted
 - **And** the CLI reports the room as overwritten rather than created
 
+### 10.28
+- **Given** a live room with seats
+- **When** the operator refreshes it via the CLI
+- **Then** the room and all of its live seats last as long as if they had been newly created, and their tokens and the
+  connected members are unaffected
+
+### 10.29
+- **Given** a room or seat that already expires later than a newly created one would
+- **When** the operator refreshes it via the CLI
+- **Then** its expiry is unchanged and the CLI says so
+
+### 10.30
+- **Given** a room or seat that has expired
+- **When** the operator refreshes it via the CLI
+- **Then** the request is refused and its token remains invalid
+
 ## 11. Room & Member Name Validation
 
 ### 11.1
@@ -719,6 +735,11 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **When** the hold-down lapses, or the operator kicks that member (`kckm`), kicks the whole room (`kckall`), or
   deletes the seat (`delmb`)
 - **Then** the freeze and its supersession history are cleared, and the next superseding seat-token join is accepted
+
+### 12.8
+- **Given** a live seat that expires before its room does
+- **When** the operator refreshes only that seat via the CLI
+- **Then** the seat lasts as long as the room, and the room and its other seats are unchanged
 
 ## 13. Diagnostics
 

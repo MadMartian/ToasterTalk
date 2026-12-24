@@ -53,6 +53,16 @@ enum Command {
         #[arg(short = 'f', long)]
         force: bool,
     },
+    /// Refresh one or more room tokens, and every seat token in each room
+    ///
+    /// Extends the expiry to what a room created now would get by default. Tokens,
+    /// token files and connected members are unaffected, and an expiry that is
+    /// already later is kept.
+    Refrm {
+        /// Room name(s) to refresh — one or more
+        #[arg(required = true, num_args = 1..)]
+        names: Vec<String>,
+    },
     /// Delete one or more rooms
     Delrm {
         /// Room name(s) to delete — one or more
@@ -95,6 +105,18 @@ enum Command {
         /// (default: the member name); only valid when adding a single member
         #[arg(long)]
         file: Option<String>,
+    },
+    /// Refresh the seat tokens of one or more members of a room
+    ///
+    /// Extends each seat to its room's expiry, the default for a new seat. The room
+    /// itself is not extended: use `refrm` to refresh a room and all of its seats.
+    #[command(name = "refmb")]
+    RefreshMember {
+        /// Room name the seats belong to
+        name: String,
+        /// Member name(s) whose seat to refresh — one or more
+        #[arg(required = true, num_args = 1..)]
+        members: Vec<String>,
     },
     /// Delete seat tokens (evicts each member if connected)
     #[command(name = "delmb")]
@@ -146,6 +168,13 @@ async fn main() {
             )
             .await;
         }
+        Command::Refrm { names } => {
+            let req = batch_request("REFRM", &[], names);
+            match send_request(&socket_path, &req).await {
+                Ok(response) => handle_refresh_response(&response),
+                Err(e) => fatal(e),
+            }
+        }
         Command::Delrm { names } => {
             let req = batch_request("DELRM", &[], names);
             match send_request(&socket_path, &req).await {
@@ -194,6 +223,13 @@ async fn main() {
             }
             match send_request(&socket_path, &req).await {
                 Ok(response) => handle_addmb_response(&response, file.as_deref(), &token_dir),
+                Err(e) => fatal(e),
+            }
+        }
+        Command::RefreshMember { name, members } => {
+            let req = batch_request("REFMB", &[name], members);
+            match send_request(&socket_path, &req).await {
+                Ok(response) => handle_refresh_response(&response),
                 Err(e) => fatal(e),
             }
         }
@@ -510,6 +546,51 @@ fn write_token_file(
     let base = sanitize_filename(file_hint.unwrap_or(name));
     let content = format!("{name}\n{token}\n");
     write_token_file_inner(token_dir, &base, &content, name)
+}
+
+// ── REFRM / REFMB ─────────────────────────────────────────────────────────────
+
+fn handle_refresh_response(response: &str) {
+    let (ok_lines, failed) = split_batch_response(response);
+    for msg in ok_lines {
+        // ROOM_REFRESHED "<room>" expires:<ts> was:<ts> seats:<n>
+        // SEAT_REFRESHED "<room>" "<member>" expires:<ts> was:<ts>
+        let fields = parse_quoted_line(msg);
+        let tagged = |tag: &str| {
+            fields
+                .iter()
+                .skip(2)
+                .find_map(|f| f.strip_prefix(tag))
+                .unwrap_or("?")
+        };
+        match fields.first().map(|s| s.as_str()) {
+            Some("ROOM_REFRESHED") if fields.len() >= 5 => {
+                println!("Room token refreshed.");
+                println!("  Name:       {}", fields[1]);
+                println!("  Seats:      {}", tagged("seats:"));
+            }
+            Some("SEAT_REFRESHED") if fields.len() >= 5 => {
+                println!("Seat token refreshed.");
+                println!("  Room:       {}", fields[1]);
+                println!("  Member:     {}", fields[2]);
+            }
+            _ => {
+                println!("{msg}");
+                continue;
+            }
+        }
+        let (expires, was) = (tagged("expires:"), tagged("was:"));
+        if expires == was {
+            println!("  Expires:    {} (unchanged)", format_unix_ts(expires));
+        } else {
+            println!(
+                "  Expires:    {} (was {})",
+                format_unix_ts(expires),
+                format_unix_ts(was)
+            );
+        }
+    }
+    exit_if_failed(failed);
 }
 
 // ── DELRM ─────────────────────────────────────────────────────────────────────

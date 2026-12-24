@@ -67,6 +67,9 @@ pub enum Error {
     #[error("no seat token registered for member '{0}' in this room")]
     SeatNotFound(String),
 
+    #[error("seat token for member '{0}' has expired; create it again with `addmb`")]
+    SeatExpired(String),
+
     // Reserved for future enforcement when send validates sender/recipient room membership
     #[allow(dead_code)]
     #[error(

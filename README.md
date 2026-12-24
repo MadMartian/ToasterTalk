@@ -119,7 +119,7 @@ toaster-talk-cli addmb "qa-review" "dev" "qa"
 # Seat token files written to ~/.toaster-talk/tokens/user/qa-review/{dev,qa}.tok
 ```
 
-`addrm`, `delrm`, `kckall`, `addmb`, `delmb` and `kckm` all accept several names in one
+`addrm`, `refrm`, `delrm`, `kckall`, `addmb`, `refmb`, `delmb` and `kckm` all accept several names in one
 command. Re-running one writes no duplicate token files when the contents are identical.
 
 `addrm` never silently replaces a room that already exists. Overwriting a room keeps its
@@ -129,6 +129,14 @@ and evicts its connected members — so at a terminal `addrm` asks
 existing room (default No: that room is skipped, the rest of the batch still runs). Without
 a terminal (scripts, CI) an existing room is an error and the command exits non-zero. Pass
 `-f` / `--force` to overwrite without asking.
+
+Rooms and seats expire. To keep one going, refresh it: the expiry moves out to what a newly
+created one would get, while tokens, `.tok` files and connected agents stay as they are.
+
+```bash
+toaster-talk-cli refrm "qa-review"         # the room and all of its seats
+toaster-talk-cli refmb "qa-review" "dev"   # one seat, up to the room's expiry
+```
 
 ### 3. Configure your AI client
 

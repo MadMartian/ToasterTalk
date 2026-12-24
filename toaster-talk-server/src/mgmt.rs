@@ -317,12 +317,14 @@ async fn dispatch(
     match parts[0].to_ascii_uppercase().as_str() {
         "ADDRM" => cmd_addrm(&parts[1..], store, app, config, false).await,
         "ADDRM_FORCE" => cmd_addrm(&parts[1..], store, app, config, true).await,
+        "REFRM" => cmd_refrm(&parts[1..], store, config.default_room_ttl_days).await,
         "DELRM" => cmd_delrm(&parts[1..], store, app).await,
         "LSRM" => cmd_lsrm(store, app).await,
         "GTRM" => cmd_gtrm(&parts[1..], store, app).await,
         "KCKM" => cmd_kckm(&parts[1..], store, app).await,
         "KCKALL" => cmd_kckall(&parts[1..], store, app).await,
         "ADDMB" => cmd_addmb(&parts[1..], store, config.master_secret.as_bytes()).await,
+        "REFMB" => cmd_refmb(&parts[1..], store).await,
         "DELMB" => cmd_delmb(&parts[1..], store, app).await,
         "LSMB" => cmd_lsmb(&parts[1..], store).await,
         "RELOAD" => cmd_reload(reload_tx).await,
@@ -455,6 +457,39 @@ async fn add_one_room(
             Err(e.to_string())
         }
     }
+}
+
+// ── REFRM ─────────────────────────────────────────────────────────────────────
+
+/// Extend rooms, and every seat in them, to the default expiry of a new room.
+async fn cmd_refrm(
+    args: &[String],
+    store: &Arc<RwLock<RoomStore>>,
+    default_ttl_days: u64,
+) -> String {
+    if args.is_empty() {
+        return err_response("REFRM requires at least one room name");
+    }
+
+    let mut results = Vec::new();
+    for name in unique_names(args) {
+        let refreshed = {
+            let mut store_write = store.write().await;
+            store_write.refresh_room(name, default_ttl_days).await
+        };
+        let result = match refreshed {
+            Ok((r, seats)) => Ok(format!(
+                "+ROOM_REFRESHED \"{name}\" expires:{} was:{} seats:{seats}",
+                r.expires_at_secs, r.old_expires_at_secs
+            )),
+            Err(e) => {
+                warn!(room = %name, error = %e, "REFRM failed");
+                Err(e.to_string())
+            }
+        };
+        results.push((name.clone(), result));
+    }
+    render_batch(results)
 }
 
 // ── DELRM ─────────────────────────────────────────────────────────────────────
@@ -746,6 +781,41 @@ async fn add_one_seat(
             Err(e.to_string())
         }
     }
+}
+
+// ── REFMB ─────────────────────────────────────────────────────────────────────
+
+/// Extend individual seats to their room's expiry, the default for a new seat.
+async fn cmd_refmb(args: &[String], store: &Arc<RwLock<RoomStore>>) -> String {
+    if args.len() < 2 {
+        return err_response("REFMB requires a room name and at least one member name");
+    }
+    let room_name = &args[0];
+
+    // An unknown room fails the whole command once rather than once per member.
+    if let Err(e) = resolve_room_token(store, room_name).await {
+        return e;
+    }
+
+    let mut results = Vec::new();
+    for member_name in unique_names(&args[1..]) {
+        let refreshed = {
+            let mut store_write = store.write().await;
+            store_write.refresh_seat(room_name, member_name).await
+        };
+        let result = match refreshed {
+            Ok(r) => Ok(format!(
+                "+SEAT_REFRESHED \"{room_name}\" \"{member_name}\" expires:{} was:{}",
+                r.expires_at_secs, r.old_expires_at_secs
+            )),
+            Err(e) => {
+                warn!(room = %room_name, member = %member_name, error = %e, "REFMB failed");
+                Err(e.to_string())
+            }
+        };
+        results.push((member_name.clone(), result));
+    }
+    render_batch(results)
 }
 
 // ── DELMB ─────────────────────────────────────────────────────────────────────
@@ -1113,7 +1183,7 @@ fn render_batch(results: Vec<(String, Result<String, String>)>) -> String {
 }
 
 /// Resolve a room name to its token, or an `err_response` string if not found.
-/// Deduplicates the resolve-room-by-name block shared by KCKM/KCKALL/DELMB/DELRM (M-R4-C05).
+/// Deduplicates the resolve-room-by-name block shared by KCKM/KCKALL/REFMB/DELMB/DELRM (M-R4-C05).
 async fn resolve_room_token(
     store: &Arc<RwLock<RoomStore>>,
     room_name: &str,

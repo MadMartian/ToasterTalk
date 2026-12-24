@@ -15,6 +15,8 @@
 //!   test_addrm_addmb_batch_*, test_delrm_delmb_kckall_batch_* → TDD 10.23–10.25
 //!   test_addrm_existing_room_*, test_addrm_batch_existing_* → TDD 10.26
 //!   test_addrm_force_overwrites_and_drops_seats → TDD 10.27
+//!   test_refrm_extends_room_and_all_seats  → TDD 10.28
+//!   test_refmb_extends_only_named_seat     → TDD 10.29, 12.8
 
 mod common;
 
@@ -704,4 +706,91 @@ async fn test_addrm_force_overwrites_and_drops_seats() {
     );
     // The room token file is identical (same token), so it is reused.
     assert!(!token_dir.join("redo_1.tok").exists());
+}
+
+// ── Token refresh ─────────────────────────────────────────────────────────────
+
+/// `refrm` extends the room and all of its seats, leaving tokens, token files and
+/// connected members alone; an unknown room in the batch fails only itself.
+#[tokio::test]
+async fn test_refrm_extends_room_and_all_seats() {
+    let dir = TempDir::new().unwrap();
+    let store = make_store(&dir);
+    let app = AppState::new();
+    let socket_path = common::test_mgmt_addr(&dir);
+    let token_dir = dir.path().join("tokens");
+    spawn_mgmt(&socket_path, &store, &app).await;
+
+    let out = run_cli(&socket_path, &token_dir, &["addrm", "--ttl", "2", "r"]).await;
+    assert!(out.status.success());
+    let out = run_cli(
+        &socket_path,
+        &token_dir,
+        &["addmb", "--ttl", "1", "r", "alice", "bob"],
+    )
+    .await;
+    assert!(out.status.success());
+    let before = store.read().await.get_by_name("r").unwrap().clone();
+    let session = common::join(&app, &store, before.token.as_str(), "carol").await;
+
+    let out = run_cli(&socket_path, &token_dir, &["refrm", "r", "ghost"]).await;
+    assert!(!out.status.success(), "the unknown room must fail the exit");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ghost"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Room token refreshed."), "got: {stdout}");
+    assert!(stdout.contains("(was "), "got: {stdout}");
+
+    let after = store.read().await.get_by_name("r").unwrap().clone();
+    // The room had 2 days; the default is 30.
+    assert!(after.expires_at_secs >= before.expires_at_secs + 27 * 86400);
+    assert_eq!(after.token, before.token);
+    assert_eq!(after.seats.len(), 2);
+    for (token, seat) in &after.seats {
+        assert!(before.seats.contains_key(token));
+        assert_eq!(seat.expires_at_secs, after.expires_at_secs);
+    }
+    assert!(!token_dir.join("r_1.tok").exists());
+    assert!(app.read().await.sessions.contains_key(&session));
+}
+
+/// `refmb` extends only the named seats, up to the room's own expiry.
+#[tokio::test]
+async fn test_refmb_extends_only_named_seat() {
+    let dir = TempDir::new().unwrap();
+    let store = make_store(&dir);
+    let app = AppState::new();
+    let socket_path = common::test_mgmt_addr(&dir);
+    let token_dir = dir.path().join("tokens");
+    spawn_mgmt(&socket_path, &store, &app).await;
+
+    create_room(&store, "r").await;
+    let args = ["addmb", "--ttl", "1", "r", "alice", "bob"];
+    assert!(run_cli(&socket_path, &token_dir, &args)
+        .await
+        .status
+        .success());
+    let before = store.read().await.get_by_name("r").unwrap().clone();
+
+    let out = run_cli(&socket_path, &token_dir, &["refmb", "r", "alice"]).await;
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Seat token refreshed."));
+
+    let after = store.read().await.get_by_name("r").unwrap().clone();
+    assert_eq!(after.expires_at_secs, before.expires_at_secs);
+    for (token, seat) in &after.seats {
+        let expected = if seat.member_name == "alice" {
+            after.expires_at_secs
+        } else {
+            before.seats[token].expires_at_secs
+        };
+        assert_eq!(seat.expires_at_secs, expected);
+    }
+
+    // Already at the room's expiry: succeeds and says nothing moved.
+    let out = run_cli(&socket_path, &token_dir, &["refmb", "r", "alice"]).await;
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("(unchanged)"));
+
+    let out = run_cli(&socket_path, &token_dir, &["refmb", "r", "ghost"]).await;
+    assert!(!out.status.success(), "a member without a seat must fail");
 }

@@ -162,6 +162,14 @@ impl Room {
     }
 }
 
+/// Outcome of refreshing a room or seat token: its expiry before and after. The
+/// two are equal when the token already lasted at least as long as a new one would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refreshed {
+    pub old_expires_at_secs: u64,
+    pub expires_at_secs: u64,
+}
+
 // ── RoomStore ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -440,10 +448,7 @@ impl RoomStore {
         }
 
         let now = now_secs()?;
-        let expires_at_secs = ttl_days
-            .checked_mul(86400)
-            .and_then(|d| now.checked_add(d))
-            .ok_or_else(|| Error::Config("room TTL causes integer overflow".into()))?;
+        let expires_at_secs = room_expiry(now, ttl_days)?;
 
         let token = generate_room_token(master_secret, &name);
 
@@ -496,6 +501,94 @@ impl RoomStore {
 
         info!(room = %name, "room deleted");
         Ok(room)
+    }
+
+    // ── Refresh ───────────────────────────────────────────────────────────────
+
+    /// Extend a room to the expiry it would get if created now with `ttl_days`,
+    /// and every live seat in it to the room's resulting expiry (the default for a
+    /// new seat). Tokens, creation timestamps and connected members are untouched.
+    ///
+    /// Never shortens: a room or seat that already expires later keeps its expiry.
+    /// An expired room is refused, and an expired seat skipped, even when the
+    /// sweeper has yet to remove it — a lapsed credential must not come back to life.
+    ///
+    /// Returns the room's old and new expiry and the number of seats covered.
+    pub async fn refresh_room(
+        &mut self,
+        name: &str,
+        ttl_days: u64,
+    ) -> Result<(Refreshed, usize), Error> {
+        let room = self.room_mut_by_name(name)?;
+        if room.is_expired() {
+            return Err(Error::RoomExpired(name.to_string()));
+        }
+
+        let old_expires_at_secs = room.expires_at_secs;
+        let expires_at_secs = room_expiry(now_secs()?, ttl_days)?.max(old_expires_at_secs);
+        room.expires_at_secs = expires_at_secs;
+
+        let mut seats_refreshed = 0usize;
+        for seat in room.seats.values_mut().filter(|s| !s.is_expired()) {
+            seat.expires_at_secs = seat.expires_at_secs.max(expires_at_secs);
+            seats_refreshed += 1;
+        }
+
+        self.save().await?;
+        info!(
+            room = %name,
+            old_expires_at_secs,
+            expires_at_secs,
+            seats_refreshed,
+            "room token refreshed along with its seat tokens"
+        );
+        Ok((
+            Refreshed {
+                old_expires_at_secs,
+                expires_at_secs,
+            },
+            seats_refreshed,
+        ))
+    }
+
+    /// Extend one seat to its room's expiry — the default for a new seat. The room
+    /// itself is not extended. Never shortens, and refuses an expired room or seat,
+    /// as [`RoomStore::refresh_room`] does.
+    pub async fn refresh_seat(
+        &mut self,
+        room_name: &str,
+        member_name: &str,
+    ) -> Result<Refreshed, Error> {
+        let room = self.room_mut_by_name(room_name)?;
+        if room.is_expired() {
+            return Err(Error::RoomExpired(room_name.to_string()));
+        }
+        let room_expires_at_secs = room.expires_at_secs;
+        let seat = room
+            .seats
+            .values_mut()
+            .find(|s| s.member_name == member_name)
+            .ok_or_else(|| Error::SeatNotFound(member_name.to_string()))?;
+        if seat.is_expired() {
+            return Err(Error::SeatExpired(member_name.to_string()));
+        }
+
+        let old_expires_at_secs = seat.expires_at_secs;
+        let expires_at_secs = old_expires_at_secs.max(room_expires_at_secs);
+        seat.expires_at_secs = expires_at_secs;
+
+        self.save().await?;
+        info!(
+            room = %room_name,
+            member = %member_name,
+            old_expires_at_secs,
+            expires_at_secs,
+            "seat token refreshed"
+        );
+        Ok(Refreshed {
+            old_expires_at_secs,
+            expires_at_secs,
+        })
     }
 
     // ── Seat management ───────────────────────────────────────────────────────
@@ -647,6 +740,14 @@ pub fn now_secs() -> Result<u64, Error> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .map_err(|_| Error::Config("system clock is set before the Unix epoch".into()))
+}
+
+/// Expiry (Unix seconds) of a room whose TTL of `ttl_days` starts at `now`.
+fn room_expiry(now: u64, ttl_days: u64) -> Result<u64, Error> {
+    ttl_days
+        .checked_mul(86400)
+        .and_then(|d| now.checked_add(d))
+        .ok_or_else(|| Error::Config("room TTL causes integer overflow".into()))
 }
 
 fn is_expired_at(expires_at_secs: u64) -> bool {
@@ -1113,6 +1214,134 @@ mod tests {
             reloaded.get_by_name("myroom").unwrap().expires_at_secs,
             9999999999
         );
+    }
+
+    /// A store holding "myroom" (`room_ttl` days) with a one-day seat for alice.
+    async fn store_with_seat(dir: &TempDir, room_ttl: u64) -> RoomStore {
+        let mut store = make_store(dir);
+        store
+            .create("myroom".into(), room_ttl, 50, TEST_MASTER_SECRET)
+            .await
+            .unwrap();
+        store
+            .create_seat("myroom", "alice", 1, TEST_MASTER_SECRET)
+            .await
+            .unwrap();
+        store
+    }
+
+    fn seat_expiry(store: &RoomStore) -> u64 {
+        store.list_seats("myroom").unwrap()[0].expires_at_secs
+    }
+
+    /// Force the expiry of alice's seat to a moment already past.
+    fn expire_seat(store: &mut RoomStore) {
+        let room = store.room_mut_by_name("myroom").unwrap();
+        room.seats.values_mut().next().unwrap().expires_at_secs = 1;
+    }
+
+    // Rubric 10.28.
+    #[tokio::test]
+    async fn test_refresh_room_extends_room_and_seats_and_persists() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store_with_seat(&dir, 2).await;
+        let before = store.get_by_name("myroom").unwrap().clone();
+
+        let earliest = now_secs().unwrap() + 30 * 86400;
+        let (refreshed, seats) = store.refresh_room("myroom", 30).await.unwrap();
+
+        assert_eq!(refreshed.old_expires_at_secs, before.expires_at_secs);
+        assert!(refreshed.expires_at_secs >= earliest);
+        assert_eq!(seats, 1);
+
+        let reloaded = make_store(&dir);
+        let after = reloaded.get_by_name("myroom").unwrap();
+        assert_eq!(after.expires_at_secs, refreshed.expires_at_secs);
+        assert_eq!(seat_expiry(&reloaded), refreshed.expires_at_secs);
+        assert_eq!(after.token, before.token);
+        assert_eq!(after.created_at_secs, before.created_at_secs);
+        assert!(after.seats.keys().eq(before.seats.keys()));
+    }
+
+    // Rubric 10.29.
+    #[tokio::test]
+    async fn test_refresh_room_never_shortens_but_still_extends_seats() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store_with_seat(&dir, 300).await;
+
+        let (refreshed, _) = store.refresh_room("myroom", 30).await.unwrap();
+
+        assert_eq!(refreshed.expires_at_secs, refreshed.old_expires_at_secs);
+        assert_eq!(seat_expiry(&store), refreshed.expires_at_secs);
+    }
+
+    // Rubric 10.30.
+    #[tokio::test]
+    async fn test_refresh_room_does_not_revive_expired_seat() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store_with_seat(&dir, 2).await;
+        expire_seat(&mut store);
+
+        let (_, seats) = store.refresh_room("myroom", 30).await.unwrap();
+
+        assert_eq!(seats, 0);
+        assert_eq!(seat_expiry(&store), 1);
+    }
+
+    // Rubric 10.30.
+    #[tokio::test]
+    async fn test_refresh_expired_room_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store_with_seat(&dir, 2).await;
+        store.room_mut_by_name("myroom").unwrap().expires_at_secs = 1;
+
+        assert!(matches!(
+            store.refresh_room("myroom", 30).await,
+            Err(Error::RoomExpired(_))
+        ));
+        assert!(matches!(
+            store.refresh_seat("myroom", "alice").await,
+            Err(Error::RoomExpired(_))
+        ));
+        assert_eq!(store.get_by_name("myroom").unwrap().expires_at_secs, 1);
+    }
+
+    // Rubric 12.8.
+    #[tokio::test]
+    async fn test_refresh_seat_extends_to_room_expiry_only() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store_with_seat(&dir, 10).await;
+        let room_expiry = store.get_by_name("myroom").unwrap().expires_at_secs;
+        let old_seat_expiry = seat_expiry(&store);
+
+        let refreshed = store.refresh_seat("myroom", "alice").await.unwrap();
+
+        assert_eq!(refreshed.old_expires_at_secs, old_seat_expiry);
+        assert_eq!(refreshed.expires_at_secs, room_expiry);
+        let reloaded = make_store(&dir);
+        assert_eq!(seat_expiry(&reloaded), room_expiry);
+        assert_eq!(
+            reloaded.get_by_name("myroom").unwrap().expires_at_secs,
+            room_expiry,
+            "refreshing a seat must not extend its room"
+        );
+    }
+
+    // Rubric 10.30.
+    #[tokio::test]
+    async fn test_refresh_seat_refuses_missing_and_expired_seats() {
+        let dir = TempDir::new().unwrap();
+        let mut store = store_with_seat(&dir, 10).await;
+
+        assert!(matches!(
+            store.refresh_seat("myroom", "ghost").await,
+            Err(Error::SeatNotFound(_))
+        ));
+        expire_seat(&mut store);
+        assert!(matches!(
+            store.refresh_seat("myroom", "alice").await,
+            Err(Error::SeatExpired(_))
+        ));
     }
 
     #[tokio::test]

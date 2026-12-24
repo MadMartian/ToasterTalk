@@ -87,7 +87,7 @@ The server enforces a maximum number of active rooms (default: 50). Creation is 
 2. Operator copies the token file to each agent's machine and tells each agent the room name and their assigned member name
 3. Each agent calls connect once (mints a session token), then scans for the room token file and calls join — attaching that room membership to its session
 4. Members exchange messages using send (fire-and-forget or send-with-reply, naming the room) and receive (optionally naming the room)
-5. Rooms expire automatically when their TTL elapses; the operator can also delete a room early via the CLI
+5. Rooms expire automatically when their TTL elapses; the operator can also delete a room early, or refresh it (and its seat tokens) to a new default lifetime, via the CLI
 6. To join additional rooms, the same session calls join again per room — one session, many rooms, one shared inbox
 
 **With seat tokens (individual credentials):**

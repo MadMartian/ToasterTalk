@@ -134,7 +134,7 @@ For full parameter lists, response fields, and the delivered-message object, see
 | `src/tools/roster.rs` | `members` handler — list members of the caller's own room (session-scoped) |
 | `src/host_cap.rs` | `REQUEST_HOST_CAP` task-local — threads the `X-Host-Cap-Secs` header value, read in `call_tool` from the request extensions, into the tool handlers; `apply_timeout(was_capped, timed_out) -> Timeout` — shared cap/elapsed classification used by both `send` and `receive` |
 | `src/http_transport.rs` | `map_session_401_to_404` — `map_response` layer on the `/mcp` route that rewrites the streamable transport's unknown-session `401` to `404` (the spec's reinitialize signal), matching the SSE transport so a post-restart stale session prompts a clean reconnect instead of a host-side hang |
-| `src/mgmt.rs` | Management protocol handler — serves CLI client requests (`ADDRM`, `ADDRM_FORCE`, `DELRM`, `LSRM`, `GTRM`, `KCKM`, `KCKALL`, `ADDMB`, `DELMB`, `LSMB`, `RELOAD`, `DUMP`) over the platform's mgmt transport (Unix socket / Windows named pipe); `handle_connection` and `dispatch` are one code path shared by both, generic over `AsyncRead + AsyncWrite` |
+| `src/mgmt.rs` | Management protocol handler — serves CLI client requests (`ADDRM`, `ADDRM_FORCE`, `REFRM`, `DELRM`, `LSRM`, `GTRM`, `KCKM`, `KCKALL`, `ADDMB`, `REFMB`, `DELMB`, `LSMB`, `RELOAD`, `DUMP`) over the platform's mgmt transport (Unix socket / Windows named pipe); `handle_connection` and `dispatch` are one code path shared by both, generic over `AsyncRead + AsyncWrite` |
 | `src/ttl.rs` | Background task — on a fixed interval, sweep expired messages, expired rooms, expired seat tokens, idle non-seat members (idle TTL), dead seat members (the dead-seat reaper: a seat idle past `seat_idle_ttl_secs` with no active receive; `0` disables), idle roomless sessions, and stale seat-contention history (`prune_seat_flaps`) |
 | `src/error.rs` | Error enum; maps internal errors to MCP JSON-RPC error codes and management protocol errors |
 
@@ -142,7 +142,7 @@ For full parameter lists, response fields, and the delivered-message object, see
 
 | Module | Responsibility |
 |---|---|
-| `cli/main.rs` | Parses subcommands (`addrm`, `delrm`, `lsrm`, `gtrm`, `kckm`, `kckall`, `addmb`, `delmb`, `lsmb`, `reload`, `dump`); writes room and seat token files locally, permissioned per-platform (`open_token_file`); connects to the server's mgmt transport (`connect()`, `#[cfg(unix)]`/`#[cfg(windows)]`-gated, with retry-on-`ERROR_PIPE_BUSY` on Windows); sends requests to server; prints response |
+| `cli/main.rs` | Parses subcommands (`addrm`, `refrm`, `delrm`, `lsrm`, `gtrm`, `kckm`, `kckall`, `addmb`, `refmb`, `delmb`, `lsmb`, `reload`, `dump`); writes room and seat token files locally, permissioned per-platform (`open_token_file`); connects to the server's mgmt transport (`connect()`, `#[cfg(unix)]`/`#[cfg(windows)]`-gated, with retry-on-`ERROR_PIPE_BUSY` on Windows); sends requests to server; prints response |
 
 **Shared crate** (`toaster-talk-common`):
 
