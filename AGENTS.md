@@ -40,3 +40,4 @@ Because `session_token` now grants access to every room your session belongs to 
 - [`sdd/ISSUES.md`](sdd/ISSUES.md) — Known unresolved issues (2 open). Read the table of contents first, then only the entries bearing on your task; consult it when investigating unexpected behaviour or before touching transport, auth, or receive.
 - [`sdd/PLAN.tls-client-auth.md`](sdd/PLAN.tls-client-auth.md) — Deferred design for client certificate authentication. Read before changing how agents authenticate over TLS.
 - [`sdd/PLAN.broadcast.md`](sdd/PLAN.broadcast.md) — Deferred design for broadcast and multi-consumer rooms. Read before adding any fanout or multi-recipient capability.
+- [`sdd/PLAN.harness-plugins.md`](sdd/PLAN.harness-plugins.md) — Draft design for per-harness plugins that keep agents listening between turns. Read before adding hooks, plugins, or anything meant to wake or re-arm an idle agent.
