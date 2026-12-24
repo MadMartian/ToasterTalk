@@ -23,8 +23,8 @@ async fn dump_includes_all_live_state_as_valid_yaml() {
     let dir = TempDir::new().unwrap();
     let store = make_store(&dir);
     let app = make_app();
-    let room_token = create_room(&store, "diag-room").await;
-    let session = join(&app, &store, &room_token, "alice").await;
+    let muffin = create_room(&store, "diag-room").await;
+    let session = join(&app, &store, &muffin, "alice").await;
 
     let socket = common::test_mgmt_addr(&dir);
     spawn_mgmt(&socket, &store, &app).await;
@@ -46,12 +46,12 @@ async fn dump_includes_all_live_state_as_valid_yaml() {
     // TDD 13.5: session is shown and round-trips through the session map.
     assert_eq!(member["session_in_map"].as_bool(), Some(true));
 
-    // TDD 13.x: a room-token member shows its auth method and a numeric idle
+    // TDD 13.x: a room-muffin member shows its auth method and a numeric idle
     // countdown (it is mortal, not exempt).
-    assert_eq!(member["auth_method"].as_str(), Some("room_token"));
+    assert_eq!(member["auth_method"].as_str(), Some("room_muffin"));
     assert!(
         member["idle_eviction_secs"].as_u64().is_some(),
-        "a room-token member must show a numeric idle countdown, got: {:?}",
+        "a room-muffin member must show a numeric idle countdown, got: {:?}",
         member["idle_eviction_secs"]
     );
 
@@ -95,10 +95,10 @@ async fn dump_includes_all_live_state_as_valid_yaml() {
         body.contains(&session.as_str()[..8]),
         "redacted session prefix should appear in the dump"
     );
-    // TDD 13.6: the room token never appears in any form.
+    // TDD 13.6: no part of a muffin appears.
     assert!(
-        !body.contains(&room_token),
-        "room token must never appear in the dump"
+        !body.contains(&muffin),
+        "a muffin must never appear in the dump"
     );
 }
 
@@ -109,8 +109,8 @@ async fn dump_is_read_only() {
     let dir = TempDir::new().unwrap();
     let store = make_store(&dir);
     let app = make_app();
-    let room_token = create_room(&store, "diag-room").await;
-    let session = join(&app, &store, &room_token, "alice").await;
+    let muffin = create_room(&store, "diag-room").await;
+    let session = join(&app, &store, &muffin, "alice").await;
 
     let socket = common::test_mgmt_addr(&dir);
     spawn_mgmt(&socket, &store, &app).await;
@@ -126,7 +126,7 @@ async fn dump_is_read_only() {
             .expect("session must still be valid after a read-only dump");
         assert!(memberships
             .iter()
-            .any(|(rt, mn)| rt.as_str() == room_token && mn == "alice"));
+            .any(|(rt, mn)| rt == "diag-room" && mn == "alice"));
     }
 
     // Two consecutive dumps describe the same membership.
@@ -154,7 +154,7 @@ async fn dump_groups_shared_inbox_once_per_multi_room_session() {
             .await
             .unwrap()
             .session_token;
-        toaster_talk_server::tools::join::handle_join_room_token(
+        common::join_as(
             &app,
             &store,
             session_token.clone(),
@@ -163,7 +163,7 @@ async fn dump_groups_shared_inbox_once_per_multi_room_session() {
         )
         .await
         .unwrap();
-        toaster_talk_server::tools::join::handle_join_room_token(
+        common::join_as(
             &app,
             &store,
             session_token.clone(),

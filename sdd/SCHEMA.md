@@ -2,7 +2,7 @@
 
 Field-level contracts for everything that crosses a ToasterTalk boundary: the MCP
 tool API, the delivered-message object, the CLI↔server management protocol, the
-on-disk token files, and the configuration file. `TECH.md` describes *where* these
+muffin format and files, the server's own stores, and the configuration file. `TECH.md` describes *where* these
 boundaries sit in the architecture and *why*; this document is the exact shape of
 what flows across them.
 
@@ -20,7 +20,7 @@ live in `server.rs` (`ConnectParams` / `JoinParams` / `SendParams` /
 `ReceiveParams` / `MembersParams` / `LeaveParams`); responses are rendered by
 the formatters in `tools/mod.rs`. Every parameter struct denies unknown fields
 (TDD 9.7) — a call carrying a field its target tool doesn't accept (for
-example, `connect` called with `join`'s `member_name`/`room_token`) is rejected
+example, `connect` called with `join`'s `member_name`/`muffin`) is rejected
 with a structured validation error rather than having the unrecognized field
 silently discarded. This is cross-cutting and not repeated per tool below.
 
@@ -28,7 +28,7 @@ One `session_token` is shared across every room an agent has joined: `connect`
 mints the identity, `join` attaches each room membership to it.
 **`session_token` is credential-grade** — because it resolves to every room the
 session belongs to (not just one), a leaked token lets whoever holds it attach
-to any of those rooms via `join`, given their own room/seat credential. Treat it
+to any of those rooms via `join`, given a muffin of their own. Treat it
 with the same care as a persisted secret for however long it lives: never log it
 in full, never paste it insecurely. Its *lifecycle* is short (minted once per
 `connect` episode, reused across that session's calls, invalidated on
@@ -41,7 +41,7 @@ optional input.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `old_session_token` | `string` | no | A prior `session_token` to rotate. Omit on a genuine first connect: mints a fresh, roomless token, nothing to invalidate. Supplied and still valid: that session — and *every* room membership under it — is invalidated immediately, and a fresh, roomless token is issued in its place. No room state or queued messages ever transfer; recover each room afterward via `join`, using the room/seat token you still hold. |
+| `old_session_token` | `string` | no | A prior `session_token` to rotate. Omit on a genuine first connect: mints a fresh, roomless token, nothing to invalidate. Supplied and still valid: that session — and *every* room membership under it — is invalidated immediately, and a fresh, roomless token is issued in its place. No room state or queued messages ever transfer; recover each room afterward via `join`, using the muffin you still hold. |
 
 **Response:**
 
@@ -57,39 +57,45 @@ cross-cutting note above.
 ### `join`
 
 Attach a room membership to an existing session. The **only** path by which any
-room membership is ever created — including an agent's very first room. Exactly
-one of `seat_token` / `room_token` must be supplied.
+room membership is ever created — including an agent's very first room.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `session_token` | `string` | yes | From `connect`. Missing/unrecognized is a hard `InvalidSessionToken` — `join` never silently mints a session. |
-| `seat_token` | `string` | one-of | Line 3 of a 3-line seat token file. Authorises this member specifically; evicts (and supersedes) any other session currently holding this room/member — unless the seat is frozen for credential contention (`SeatContention`, below). |
-| `room_token` | `string` | one-of | Line 2 of a 2-line room token file. Shared-access credential. Never supersedes another session — a name collision is rejected outright (see Errors). |
-| `member_name` | `string` | yes | 1–40 chars, `[a-zA-Z0-9_-]`. The name this agent takes in *this* room (may differ from names used in the session's other rooms). |
+| `muffin` | `string` | yes | The contents of a [muffin file](#muffin-files-operator--agent). Surrounding whitespace is ignored. A seat muffin evicts (and supersedes) any other session currently holding its seat — unless the seat is frozen for credential contention (`SeatContention`, below). A room muffin never supersedes another session: a name collision is rejected outright (see Errors). |
+| `member_name` | `string` | with a room muffin | 1–40 chars, `[a-zA-Z0-9_-]`. The name this agent takes in *this* room (may differ from names used in the session's other rooms). Optional with a seat muffin, where it must equal the seat's name. |
+| `description` | `string` | no | How this member describes itself to the others, shown by `members` in place of any description the muffin carries. At most 255 bytes, with no control characters and no `"`. |
 
 **Response:**
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `room` | `string` | The room name just joined. |
+| Field | Type | Optional | Description |
+|-------|------|----------|-------------|
+| `room` | `string` | no | The exact name of the room just joined. |
+| `member_name` | `string` | no | The name the caller now has in that room. |
+| `description` | `string` | yes | The description the *muffin* carries, which suggests a role without binding the agent. |
 
 Errors: `InvalidSessionToken` (missing/unrecognized `session_token`),
-`MemberNameTaken` (room-token path: name in use by a *different* session —
+`MuffinNotAuthentic` (not a muffin, altered, or signed by a key not on the keyring),
+`MuffinNotStarted` and `MuffinExpired` (each states the time), `RoomNotFound` /
+`RoomExpired` (no live room has the name the muffin carries), `MuffinBurnt`,
+`MemberNameRequired` (room muffin without `member_name`), `SeatNameMismatch`
+(seat muffin with another name), `InvalidMemberName`, `InvalidDescription`,
+`MemberNameTaken` (room muffin: name in use by a *different* session —
 **fatal, non-retryable**, no `old_session_token` escape hatch on `join`),
 `AlreadyJoinedRoom` (the caller's own session already belongs to this room —
-rejected as redundant, not a no-op), invalid/expired room or seat token,
-`RoomExpired`, `SeatContention` (seat-token path only — see below).
+rejected as redundant, not a no-op), `SeatContention` (seat muffin only — see below).
 
-A join whose room (or, for a seat join, seat) is deleted concurrently gets exactly
-what a join against the already-deleted credential gets — `invalid room token` /
-`invalid or expired seat token` — or, if the join registered first, the deletion
-evicts the new membership. It never leaves a membership attached to a room or seat
-that no longer exists in the store.
+A muffin is checked only when joining. A member stays connected after its muffin
+expires.
+
+A join that runs while its room is deleted, its muffin burnt or its key removed is
+either refused as if that had already happened or, if it registered first, evicted by
+it. It never leaves a membership that should have gone.
 
 **`SeatContention`** — the seat (room + member) has been superseded more than
 `[rooms].seat_flap_threshold` times within `seat_flap_window_secs`, which means two
-live agents are sharing one seat token. The seat is frozen for
-`seat_flap_hold_down_secs`: a seat-token `join` that would supersede the current
+live agents are sharing one seat muffin. The seat is frozen for
+`seat_flap_hold_down_secs`: a `join` with a seat muffin that would supersede the current
 holder is rejected with this error and the holder keeps its membership. A frozen
 seat with **no** current holder can still be claimed (the freeze blocks
 supersession only). Message: `seat '<member>' in room '<room>' is frozen for another
@@ -97,8 +103,8 @@ supersession only). Message: `seat '<member>' in room '<room>' is frozen for ano
 rounded up. Agents must treat it as non-retryable: do not retry in a loop and do not
 join under another name; surface it to the operator. The freeze ends when the
 hold-down lapses (history reset, counting restarts at zero) or when the operator
-runs `KCKM` for that member (the documented clear), `KCKALL` for the room, or
-`DELMB` for the seat; deleting or expiring the room clears it too. The supersession
+runs `KCKM` for that member (the documented clear), `KCKALL` for the room, or burns
+the muffin the holder joined with; deleting or expiring the room clears it too. The supersession
 that trips the threshold is itself accepted, so its joiner becomes the frozen
 holder.
 
@@ -125,9 +131,8 @@ Removes only this one room membership. If this was the session's last
 remaining membership, the whole session (and its shared inbox) is torn down —
 the same last-membership teardown every other eviction path applies (see
 `TECH.md`'s concurrency model). Other room memberships under the same session
-are left completely unaffected. `leave` never touches a persisted seat
-credential in `RoomStore` — a seat holder can `join` the same room again later
-with the same seat token.
+are left completely unaffected. `leave` does not affect the muffin, which can be
+used to `join` the same room again later.
 
 ### `send`
 
@@ -169,7 +174,7 @@ Block until at least one matching message arrives or the timeout elapses.
 |-------|------|----------|-------------|
 | `session_token` | `string` | yes | From `connect`. |
 | `timeout_secs` | `u64` | no | Max block. Default `default_receive_timeout_secs` (30). Clamped to `max_receive_timeout_secs`. |
-| `room` | `string` | no | Restrict this receive to one specific room (name, not token) the session has joined. Omitted (default): blocks until a message from *any* joined room arrives and drains the oldest of them (up to `max_receive_batch`) — each message reports its own `room`. Supplied: blocks and drains only that room's messages (the cap applies to the filtered drain), leaving the session's other rooms' messages queued for a later call. |
+| `room` | `string` | no | Restrict this receive to one specific room the session has joined. Omitted (default): blocks until a message from *any* joined room arrives and drains the oldest of them (up to `max_receive_batch`) — each message reports its own `room`. Supplied: blocks and drains only that room's messages (the cap applies to the filtered drain), leaving the session's other rooms' messages queued for a later call. |
 
 **Response:**
 
@@ -198,7 +203,9 @@ List the members of a room the caller's session has joined.
 |-------|------|-------------|
 | `room` | `string` | The room name. |
 | `member_count` | `int` | Number of connected members. |
-| `members` | `string[]` | Member names, sorted (includes the caller), or `[]`. |
+| `members` | *object[]* | Sorted by name (includes the caller), or `[]`. |
+| `members[].name` | `string` | Member name. |
+| `members[].description` | `string` | *Optional.* The member's own description if it gave one when joining, otherwise its muffin's. |
 
 ### Message object
 
@@ -255,49 +262,65 @@ double-quoted for structural clarity.
 
 | Command | Request | Success response |
 |---------|---------|------------------|
-| `ADDRM` | `ADDRM "<name>" ["<name>" ...] [TTL <days>]` | `+ROOM_CREATED "<name>" <token> <expires_unix>`; an existing name fails with `-ROOM_EXISTS "<name>" <text>` |
+| `ADDRM` | `ADDRM "<name>" ["<name>" ...] [TTL <days>]` | `+ROOM_CREATED "<name>" <muffin> <expires_unix>`; an existing name fails with `-ROOM_EXISTS "<name>" <text>` |
 | `ADDRM_FORCE` | `ADDRM_FORCE "<name>" ["<name>" ...] [TTL <days>]` | as `ADDRM`; a replaced room's line ends ` replaced evicted:<count>` |
-| `REFRM` | `REFRM "<name>" ["<name>" ...]` | `+ROOM_REFRESHED "<name>" expires:<ts> was:<ts> seats:<count>` |
+| `REFRM` | `REFRM "<name>" ["<name>" ...]` | `+ROOM_REFRESHED "<name>" expires:<ts> was:<ts>` |
 | `DELRM` | `DELRM "<name>" ["<name>" ...]` | `+ROOM_DELETED "<name>" evicted:<count>` |
 | `LSRM` | `LSRM` | `*<n>` then `<name> created:<ts> expires:<ts> members:<n>` per room |
 | `GTRM` | `GTRM "<name>"` | `+ROOM "<name>" created:<ts> expires:<ts> members:<n>` then one member name per line |
 | `KCKM` | `KCKM "<room>" "<member>" ["<member>" ...]` | `+KICKED "<room>" kicked:<member> [...] [notfound:<member> ...]` |
+| `KCKM_BURN` | `KCKM_BURN "<room>" "<member>" ["<member>" ...]` | `+KICKED_BURNT "<room>" burnt:<fingerprint> [...] evicted:<member> [...] [notfound:<member> ...]` |
 | `KCKALL` | `KCKALL "<room>" ["<room>" ...]` | `+KICKED_ALL "<room>" evicted:<count>` |
-| `ADDMB` | `ADDMB "<room>" "<member>" ["<member>" ...] [TTL <days>]` | `+SEAT_CREATED "<room>" "<member>" <seat_token> <expires_unix>` |
-| `REFMB` | `REFMB "<room>" "<member>" ["<member>" ...]` | `+SEAT_REFRESHED "<room>" "<member>" expires:<ts> was:<ts>` |
-| `DELMB` | `DELMB "<room>" "<member>" ["<member>" ...]` | `+SEAT_DELETED "<room>" "<member>"` |
-| `LSMB` | `LSMB "<room>"` | `*<n>` then `"<member>" created:<ts> expires:<ts>` per seat |
+| `BAKE` | `BAKE "<room>" [ttl:<days>] [from:<unix_ms>]` | `+MUFFIN_BAKED <muffin>` |
+| `ADDMB` | `ADDMB "<room>" "<seat>" ["<seat>" ...] [ttl:<days>] [from:<unix_ms>] [desc:"<text>"]` | `+MUFFIN_BAKED <muffin>` per seat |
+| `INSPECT` | `INSPECT <muffin>` | `+ACCEPTED`, or `+REFUSED <reason>` when `join` would refuse it |
+| `BURN` | `BURN <muffin>` | `+BURNT <fingerprint> room:"<room>" [seat:"<seat>"] [already] [evicted:<member> ...]` |
+| `UNBURN` | `UNBURN <fingerprint> [<fingerprint> ...]` | `+UNBURNT <fingerprint> room:"<room>" [seat:"<seat>"]` |
+| `LSBURNT` | `LSBURNT ["<room>"]` | `*<n>` then `<fingerprint> room:"<room>" [seat:"<seat>"] burnt:<ts> expires:<ts or never>` per burn |
+| `LSKEY` | `LSKEY` | `*<n>` then `key:<id> created:<ts> signs:<yes or no>` per key, oldest first |
+| `ADDKEY` | `ADDKEY` | `+KEY_ADDED key:<id> old:<id>`, the second being the key to remove once replacements are out; refused while two keys are present |
+| `DELKEY` | `DELKEY <id>` | `+KEY_REMOVED key:<id> [evicted:<room>/<member> ...]`; refused for the key that signs |
 | `RELOAD` | `RELOAD` | `+RELOADED` once the reload has actually been applied (TDD 8.17) |
-| `DUMP` | `DUMP` | `+DUMP` then a redacted YAML body — the live in-memory snapshot (see `TECH.md` and TDD §13; seat-contention fields below) |
+| `DUMP` | `DUMP` | `+DUMP` then a redacted YAML body — the live in-memory snapshot (see `TECH.md` and TDD §13; member fields below) |
 
-**Batch commands.** `ADDRM`, `ADDRM_FORCE`, `REFRM`, `DELRM`, `KCKALL`, `ADDMB`, `REFMB` and `DELMB` accept several
-names in one request (`KCKM` already does). The response is one line per distinct
+**Batch commands.** `ADDRM`, `ADDRM_FORCE`, `REFRM`, `DELRM`, `KCKALL`, `ADDMB` and
+`UNBURN` accept several names (fingerprints, for `UNBURN`) in one request, as do
+`KCKM` and `KCKM_BURN` with their own response forms. The response is one line per distinct
 name, in request order, each either that command's usual `+...` success line (the
 table above) or `-<message>`; with more than one name a failure line reads
 `-<name>: <message>`, so a single-name response is identical to the pre-batch form.
 Items are independent — there is no all-or-nothing rollback — and the CLI exits
-non-zero if any line is a `-`. A trailing `TTL <days>` applies to every name and is
+non-zero if any line is a `-`. A trailing `TTL <days>` on `ADDRM`/`ADDRM_FORCE` applies to every name and is
 recognised only after at least one name (so a lone item called `ttl` is a name; a
 batch whose *last* name is `ttl` is read as a TTL with no value and refused). An
-over-cap `TTL` refuses the whole `ADDRM`/`ADDRM_FORCE` before anything is created. For `DELMB`/`REFMB`
+over-cap `TTL` refuses the whole command before anything is created. For `ADDMB`
 an unknown room fails the whole command; for `KCKALL`/`DELRM`/`REFRM` it fails that item.
 
-**Refreshing tokens.** `REFRM` extends a room to the expiry a room created now would
-get by default (`default_ttl_days`) and each of its seats to the room's resulting
-expiry; `seats` counts the seats covered. `REFMB` extends the named seats to their
-room's expiry, the default for a new seat, and leaves the room alone. Neither takes a
-`TTL`. A refresh never shortens: an expiry already later is kept, so `expires` equals
-`was`. Tokens, `created` timestamps and connected members are unaffected. An expired
-room or seat is refused even if the sweeper has yet to remove it; `REFRM` skips
-expired seats.
+**Baking.** The options of `BAKE` and `ADDMB` are tagged words, which cannot be mistaken for a
+seat because a member name has no `:`. `ttl` is in days counted from the muffin's
+start, from 1 up to `max_ttl_days`; without it the muffin never expires. `from` is
+refused if it has passed; without it the muffin starts now. The response carries the
+whole muffin, from which the CLI reads the fields it prints and the file it writes.
+
+**Refreshing a room.** `REFRM` extends a room to the expiry a room created now would
+get by default (`default_ttl_days`). It takes no `TTL`. A refresh never shortens: an
+expiry already later is kept, so `expires` equals `was`. The `created` timestamp,
+muffins and connected members are unaffected. An expired room is refused even if the
+sweeper has yet to remove it.
+
+**Burning.** `BURN` takes one muffin per request, since a request is limited to
+64 KiB. The muffin must be authentic, but it may have expired, because members who
+joined with it may still be connected. `already` marks one that was burnt before.
+`KCKM_BURN` burns the muffin each named member joined with. Both write the burn to disk
+first and then evict every member who joined with one of those muffins, listing them;
+if the write fails, nobody is evicted. No `join` can run between the two.
 
 `KCKM` additionally clears any seat-contention freeze and supersession history for
 each named member (logged at INFO when a live freeze was cleared); `KCKALL` does
-the same for every seat in the room, and `DELMB` for the deleted seat. Response
-lines are unchanged.
+the same for every seat in the room, and `BURN`/`KCKM_BURN` for each seat they evict.
 
-**`DUMP` seat-contention fields.** Every member row whose `auth_method` is
-`"seat"` carries three extra keys (room-token rows do not):
+**`DUMP` member fields.** `auth_method` is `"room_muffin"` or `"seat_muffin"`. A row of
+the second kind carries three extra keys about seat contention:
 
 | Key | Value |
 |-----|-------|
@@ -305,15 +328,14 @@ lines are unchanged.
 | `last_supersede_secs_ago` | Seconds since the most recent supersession, or `"never"`. |
 | `seat_frozen_secs_remaining` | Seconds left on a contention freeze (rounded up), or `"no"` when not frozen. |
 
-**Existing rooms: `ADDRM` refuses, `ADDRM_FORCE` overwrites.** A room token is
-derived from the room name, so re-creating a live room would land on the same token
-and replace it. `ADDRM` therefore never replaces: an item naming an existing room
+**Existing rooms: `ADDRM` refuses, `ADDRM_FORCE` overwrites.** `ADDRM` never replaces a
+room: an item naming an existing room
 fails with `ROOM_EXISTS "<name>" <human text>` (so `-ROOM_EXISTS "<name>" ...` alone,
 or `-<name>: ROOM_EXISTS "<name>" ...` in a batch) and that room is left untouched —
-seats, timestamps and members intact. The `ROOM_EXISTS "` marker is the stable,
+timestamps and members intact. The `ROOM_EXISTS "` marker is the stable,
 machine-matchable part; the trailing text is advisory. `ADDRM_FORCE` takes the same
-arguments and replaces any existing room: same token, no seats, fresh created/expiry
-timestamps, and every live member of it evicted through the same path as `DELRM`;
+arguments and replaces any existing room: fresh created/expiry
+timestamps, a further room muffin, and every live member of it evicted through the same path as `DELRM`. Muffins and burns are unaffected;
 its success line gains a trailing ` replaced evicted:<count>` (absent when the name
 was new, so a parser that reads only the first four fields still works). Replacing
 does not count against `max_rooms`. Overwrite is a separate verb rather than an
@@ -330,10 +352,9 @@ merely queued, so a `-<message>` error means the reload task itself is gone
 value failed to apply — a bad edit is logged and the previous config kept, exactly
 as `SIGHUP` behaves, and still returns `+RELOADED`.
 
-`ADDRM` returns the room token in the response; the CLI writes the token file locally
-(permissioned to the owning account only — mode `0600` on Unix, ACL inheritance on
-Windows; see Token file formats below) and never sends it back. Room tokens never
-appear in `LSRM` output.
+`ADDRM` creates the room and bakes a room muffin for it that never expires. If the baking fails the
+item reports so, with the room left in place: `BAKE` provides one. The CLI writes each muffin it receives to a
+file (see [Muffin files](#muffin-files-operator--agent)). The server keeps no copy.
 
 **Name constraints** (enforced server-side at creation): room and member names are
 non-empty, ≤ 40 chars, and must not contain spaces, `"`, or `\0`; member names are
@@ -341,43 +362,99 @@ further restricted to `[a-zA-Z0-9_-]`.
 
 ---
 
-## Token file formats (operator ↔ agent)
+## Muffin format
 
-Out-of-band credential files written by the CLI under `~/.toaster-talk/tokens/`
-(`%USERPROFILE%\.toaster-talk\tokens` on Windows). Agents scan them at connect
-time: seat files first (recursively under `tokens/user/`), then room files (flat
-in `tokens/`).
+A muffin is a binary credential. Its fields run in this order with no padding, and
+integers are big-endian.
 
-Permissioned so only the owning account can read them: mode `0600` on Unix. On
+| Field | Bytes | Meaning |
+|-------|-------|---------|
+| Key identifier | 1 | The key on the [keyring](#keyring-keyringyaml) that signed it. `1..=255` |
+| Baked at | 6 | Unix milliseconds. Not valid before this time |
+| Expiration | 6 | Unix milliseconds, not valid from this time on. Zero means never |
+| Room name | 1 + n | Length, then UTF-8. Never empty |
+| Seat name | 1 + n | Length zero makes this a room muffin |
+| Description | 1 + n | Length zero means none. Always none on a room muffin |
+| Signature | 64 | Ed25519, over the text `ToasterTalk muffin v1`, a zero byte, and every field above |
+
+Its **payload** is every field but the signature, and its **fingerprint** is the
+SHA-256 of the payload, shown as 64 lowercase hex digits. Names follow the name constraints above, and the
+description the rules given for `join`. Missing or surplus bytes are refused.
+
+There is no version byte. A later format would sign a different text, so that muffins
+of one version fail verification under another.
+
+In files, in `join` and in the management protocol, a muffin is one line of base64url text without
+padding.
+
+### Muffin files (operator → agent)
+
+Written by the CLI under `~/.toaster-talk/muffins/` (`%USERPROFILE%\.toaster-talk\muffins`
+on Windows, or wherever `--muffin-dir` says), and copied by the operator to wherever the agent runs. Each holds
+one muffin and a newline.
+
+| File | Contents |
+|------|----------|
+| `muffins/<room>.mfn` | Room muffin |
+| `muffins/user/<room>/<seat>.mfn` | Seat muffin |
+
+Both names are simplified (`sanitize_filename`): lowercased, with spaces turned to `_` and everything
+else removed but letters, digits, `-` and `_`. A name with nothing left becomes `muffin`.
+The names in the file itself are exact, and `join` returns them.
+
+An existing file is never overwritten. The next muffin for the same name goes to
+`<name>.1.mfn`, then `<name>.2.mfn`; the highest number is the newest. A simplified
+name holds no dot, so numbered files cannot clash with those of another name.
+
+Only the owning account can read them: mode `0600` on Unix. On
 Windows there is no `chmod` analog — the CLI creates the file with `create_new`
-and relies on the token directory's own ACL being inherited onto it. Under the
-default location (`%USERPROFILE%\.toaster-talk\tokens`) that ACL is the profile's
+and relies on the folder's own ACL being inherited onto it. Under the
+default location that ACL is the profile's
 own — owner, `SYSTEM`, and `Administrators` only, the practical equivalent of
 `0600`. This is inheritance, not an explicit grant the CLI makes: an operator who
-points `--token-dir` at a location with a broader ACL (for example a shared drive,
+points `--muffin-dir` at a location with a broader ACL (for example a shared drive,
 or a fresh top-level directory that inherited a permissive default) gets whatever
-that directory grants, since nothing in `write_token_file_inner`/`open_token_file`
-narrows it further. Keep `--token-dir` under a user profile (or another
+that directory grants. Keep it under a user profile (or another
 already-restricted directory) to preserve the `0600`-equivalent guarantee.
 
-**Room token file** — 2 lines, at `~/.toaster-talk/tokens/<sanitized-room>.tok`:
-```
-<room name>
-<base64-encoded room token>
-```
+---
 
-**Seat token file** — 3 lines, at `~/.toaster-talk/tokens/user/<room>/<member>.tok`:
-```
-<room name>
-<member name>
-<base64-encoded seat token>
-```
+## Server stores
 
-**Filename derivation** (`sanitize_filename`): the room name (room files) or member
-name (seat files) is lowercased, non-alphanumerics stripped except spaces → `_`. On
-collision within a directory, a file already holding identical contents is reused; otherwise
-an incrementing suffix (`_1`, `_2`, …) is appended. Seat
-files are grouped one subdirectory per room, so seats are self-describing on disk.
+YAML files that the server reads and writes. Both refuse unknown fields. A file that does
+not parse stops the server from starting and is left as it was.
+
+### Room store (`rooms.yaml`)
+
+At `[rooms].store_path`.
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `rooms` | map | yes | Room records, each under the room's name |
+| `rooms.<name>.name` | `string` | yes | The same name again |
+| `rooms.<name>.created_at_secs` | `u64` | yes | Unix seconds |
+| `rooms.<name>.expires_at_secs` | `u64` | yes | Unix seconds |
+| `burns` | map | no | Burns, each under the muffin's fingerprint |
+| `burns.<fingerprint>.room` | `string` | yes | The room it opened |
+| `burns.<fingerprint>.seat` | `string` | no | Its seat, if it was a seat muffin |
+| `burns.<fingerprint>.burnt_at_secs` | `u64` | yes | Unix seconds |
+| `burns.<fingerprint>.expires_at_ms` | `u64` | no | The muffin's own expiration, in Unix milliseconds |
+| `burns.<fingerprint>.key_id` | `u8` | yes | The key that signed it |
+
+### Keyring (`keyring.yaml`)
+
+Beside the room store. Read at startup only, and changed by `ADDKEY` and `DELKEY`.
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `keys` | list | yes | Oldest first. The last one signs |
+| `keys[].id` | `u8` | yes | `1..=255` |
+| `keys[].created_at_ms` | `u64` | yes | Unix milliseconds. An input to the private key, so changing it makes the key unable to sign |
+| `keys[].public_key` | `string` | yes | Ed25519 public key, base64url |
+
+The private key is not stored. Its seed is HMAC-SHA256, under the master secret, of the text
+`ToasterTalk muffin key v1`, a zero byte, `id` (1 byte) and `created_at_ms` (8 bytes, big-endian). When the last key cannot be derived from the current master
+secret, the server adds one at startup and warns that the others are still accepted.
 
 ---
 
@@ -402,9 +479,9 @@ change: *live* = takes effect on the next tool call / sweep / mgmt connection;
 | `port` (`TOASTER_PORT`) | `u16` | `16669` | restart | MCP endpoint port. Must not be on the [WHATWG Fetch blocked-port list](https://fetch.spec.whatwg.org/#port-blocking) (e.g. 6665–6669): MCP hosts built on Node's `fetch` refuse to connect to those. |
 | `tls_cert` (`TOASTER_TLS_CERT`) | `path` | unset | live† | PEM certificate chain, leaf first. Relative paths in the file resolve against the config directory. Set together with `tls_key` to serve HTTPS only; setting just one, or an unreadable or mismatched pair, is a fatal startup error. |
 | `tls_key` (`TOASTER_TLS_KEY`) | `path` | unset | live† | PEM private key (unencrypted) for `tls_cert`. Same resolution rules. |
-| `log_level` (`TOASTER_LOG_LEVEL`) | `string` | `"info"` | live | `trace\|debug\|info\|warn\|error`. `RUST_LOG`, if set, wins for the process lifetime. |
+| `log_level` (`TOASTER_LOG_LEVEL`) | `string` | `"info"` | live | `trace\|debug\|info\|warn\|error`, or `RUST_LOG`-style directives. `rmcp` stays at `info` under `debug` and `trace` unless a directive names it, e.g. `debug,rmcp=debug`. `RUST_LOG`, if set, wins for the process lifetime, under the same rule. |
 | `mgmt_socket` (`TOASTER_MGMT_SOCKET`) | `path` | `/run/toaster-talk/mgmt.sock` (Linux); `/usr/local/var/run/toaster-talk/mgmt.sock` (macOS); `\\.\pipe\toaster-talk` (Windows) | restart | CLI transport address. Linux uses a mode-`0660`, `operator`-group socket under `/run`; macOS uses the persistent `/usr/local` parent and the root daemon's `root:wheel` socket, so the CLI requires `sudo`. Windows uses a named pipe whose DACL is restricted to the pipe's creator-owner and built-in Administrators. |
-| `master_secret_file` (`TOASTER_MASTER_SECRET_FILE`) | `path` | — (**required**) | restart | Path (relative to config dir or absolute) to the master secret: a 40–120 char UTF-8 passphrase. Derives all room/seat tokens via HMAC-SHA256. Server refuses to start without it. |
+| `master_secret_file` (`TOASTER_MASTER_SECRET_FILE`) | `path` | — (**required**) | restart | Path (relative to config dir or absolute) to the master secret: a 40–120 char UTF-8 passphrase. Derives the key that signs muffins. Server refuses to start without it. |
 
 † The paths and the files' contents are re-read on every reload trigger; a pair that
 fails to load keeps the running certificate. Turning TLS on or off needs a restart.
@@ -416,7 +493,7 @@ fails to load keeps the running certificate. Turning TLS on or off needs a resta
 | `store_path` (`TOASTER_STORE_PATH`) | `path` | `/var/lib/toaster-talk/rooms.yaml` (Unix); `%ProgramData%\ToasterTalk\rooms.yaml` (Windows) | restart\* | Persisted room store. |
 | `max_rooms` (`TOASTER_MAX_ROOMS`) | `usize` | `50` | live | Hard ceiling on active rooms. |
 | `default_ttl_days` (`TOASTER_DEFAULT_ROOM_TTL_DAYS`) | `u64` | `30` | live | Default room TTL. |
-| `max_ttl_days` (`TOASTER_MAX_ROOM_TTL_DAYS`) | `u64` | `365` | live | Hard ceiling on room TTL (1 year). |
+| `max_ttl_days` (`TOASTER_MAX_ROOM_TTL_DAYS`) | `u64` | `365` | live | Hard ceiling on room TTL (1 year), and on a muffin's TTL when it has one. |
 | `seat_flap_threshold` (`TOASTER_SEAT_FLAP_THRESHOLD`) | `u32` | `3` | live | Seat-contention flap detection: a seat superseded **more than** this many times within `seat_flap_window_secs` is frozen (see `SeatContention`). `0` disables detection. Bounded `0..=1000`; out of range is a config error, never clamped. |
 | `seat_flap_window_secs` (`TOASTER_SEAT_FLAP_WINDOW_SECS`) | `u64` | `30` | live | Sliding window over which supersessions are counted. Bounded `1..=3600`. |
 | `seat_flap_hold_down_secs` (`TOASTER_SEAT_FLAP_HOLD_DOWN_SECS`) | `u64` | `60` | live | How long a contended seat stays frozen. Bounded `1..=86400`. |
@@ -424,7 +501,7 @@ fails to load keeps the running certificate. Turning TLS on or off needs a resta
 \* `store_path` — the *path* is restart-only (it cannot be repointed to a different file
 in-process), but the room store's **contents** at that path are re-read on every
 reload trigger, same as a config reload: hand-edit `rooms.yaml` (for example to
-extend a room's or seat's `expires_at_secs`) and trigger a reload (`systemctl
+extend a room's `expires_at_secs`) and trigger a reload (`systemctl
 reload` on Unix, or `RELOAD` via the mgmt protocol on any platform) to pick it up
 without a restart. A missing or corrupt file leaves the running store intact, same
 as a malformed `config.toml` edit.
@@ -445,6 +522,6 @@ as a malformed `config.toml` edit.
 | `max_inbox_messages` (`TOASTER_MAX_INBOX_MESSAGES`) | `usize` | `100` | live | Per-member inbox cap; a `send` that would exceed it is rejected (`InboxFull`). |
 | `max_receive_batch` (`TOASTER_MAX_RECEIVE_BATCH`) | `usize` | `16` | live | Most messages one `receive` call — or one send-with-reply reply drain — returns. Further matching messages stay queued in order and are reported in the response's `remaining`. Must be `1..=1000`; `0` or `> 1000` is a fatal config error (a reload with a bad value keeps the running config). A fixed bound rather than `max_inbox_messages`, so lowering the inbox cap never invalidates the batch setting; a value above the inbox cap is accepted and simply never reached. No CLI flag (like the other `[messages]` knobs: file → env). |
 
-`master_secret` is restart-only by necessity: rotating it in-process would invalidate
-every live session and seat token. (Test builds also honour an inline
+`master_secret` is restart-only: a changed one takes effect as a new key on the
+keyring, which is loaded at startup. (Test builds also honour an inline
 `TOASTER_MASTER_SECRET`; see `config.rs`.)

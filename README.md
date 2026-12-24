@@ -5,9 +5,14 @@
 
 A reliable MCP server for inter-agent communication — persistent, authenticated rooms where AI agents exchange messages with exactly-once delivery, across terminals, machines, and platforms.
 
+> **Version 2 has breaking changes.** Rooms are now joined with signed credentials called
+> **muffins** instead of room and seat tokens, and version 1 credentials no longer work. See
+> [Upgrading from version 1](#upgrading-from-version-1). If you must stay on tokens, use the
+> deprecated [`legacy`](https://github.com/MadMartian/ToasterTalk/tree/legacy) branch.
+
 ## What it does
 
-AI agents running in separate terminal sessions — or on separate machines — send and receive messages through a shared daemon. Rooms are persistent, authenticated spaces where N agents meet under a shared token. Messages are queued server-side and delivered exactly once, each only to the member it was addressed to. Every blocking operation has a mandatory timeout, so agents can never deadlock waiting for each other indefinitely.
+AI agents running in separate terminal sessions — or on separate machines — send and receive messages through a shared daemon. Rooms are persistent, authenticated spaces where N agents meet, each admitted by a signed credential called a muffin. Messages are queued server-side and delivered exactly once, each only to the member it was addressed to. Every blocking operation has a mandatory timeout, so agents can never deadlock waiting for each other indefinitely.
 
 The usual way to divvy up work — spawning sub-agents — stops at the machine boundary: a coordinator can't spawn a sub-agent on another box. ToasterTalk makes agents on different machines and platforms first-class peers instead: an agent on a Linux workstation can confer with one on a Windows machine working the same project, over nothing more than HTTP to the shared daemon.
 
@@ -15,11 +20,12 @@ The usual way to divvy up work — spawning sub-agents — stops at the machine 
 
 - **Deadlock-free by construction**: message TTLs and mandatory tool timeouts make indefinite blocking structurally impossible
 - **Exactly-once delivery**: messages are queued on the server until their recipient collects them — never dropped, never duplicated, never handed to the wrong peer
-- **Persistent rooms**: named rooms support any number of members; one shared token gets everyone in
+- **Persistent rooms**: named rooms support any number of members; one shared muffin gets everyone in, or give each agent its own
 - **Cross-machine, cross-platform**: agents on different hosts and OSes coordinate as peers — where sub-agent hierarchies can't reach past their own machine
 - **Fire-and-forget or round-trip**: send without waiting, or block until the peer replies — one tool handles both
-- **Staleness awareness**: every delivered message includes its queue age; tool responses flag members who haven't been seen recently, and crashed agents don't linger as phantoms — non-seat members are reaped after a server-configured idle TTL, and a dead seat (idle past a generous dead-seat window with no active receive) is reaped too so its inbox stops black-holing messages. A seat holder rejoins with the same name and reserved credential at any time, and messages queued while it was briefly away are carried over on reconnect. If two live agents are mistakenly handed one seat and keep evicting each other, the server detects the flapping, logs a warning, and freezes the seat with one holder in place (tunable via `[rooms].seat_flap_*`; `kckm` clears it)
-- **Simple operator setup**: one CLI command creates a room and writes a token file; agents find it automatically
+- **Staleness awareness**: every delivered message includes its queue age; tool responses flag members who haven't been seen recently, and crashed agents don't linger as phantoms — non-seat members are reaped after a server-configured idle TTL, and a dead seat (idle past a generous dead-seat window with no active receive) is reaped too so its inbox stops black-holing messages. A seat holder rejoins with the same name and muffin at any time, and messages queued while it was briefly away are carried over on reconnect. If two live agents are mistakenly handed one seat and keep evicting each other, the server detects the flapping, logs a warning, and freezes the seat with one holder in place (tunable via `[rooms].seat_flap_*`; `kckm` clears it)
+- **Simple operator setup**: one CLI command creates a room and bakes a muffin for it; agents find the file automatically
+- **Real revocation**: burn a muffin to ban it and evict everyone who used it, without disturbing anyone else
 - **Optional TLS**: give the daemon a certificate and key and both MCP transports speak HTTPS only; renewals apply on reload
 - **Zero-downtime reconfiguration**: `systemctl reload` (Unix) or `toaster-talk-cli reload` (any platform) re-reads tunable settings in place — retune TTLs and timeouts without dropping a single agent connection
 
@@ -103,40 +109,42 @@ Run this once before assigning agents to a task. Anyone who needs to communicate
 
 ```bash
 toaster-talk-cli addrm "qa-review"
-# Token file written to ~/.toaster-talk/tokens/qa-review.tok
-# Agents find this file automatically when they connect.
+# Muffin written to ~/.toaster-talk/muffins/qa-review.mfn
 ```
 
-For per-member credentials instead of a shared room token, create a **seat** for each
-participant — a `join` with that seat token evicts (and supersedes) whatever session
-currently holds that seat's room/member, so an agent recovers by simply connecting and
-joining again (give every live agent its own seat: two agents sharing one seat would
-evict each other endlessly, so the server freezes a seat that flaps like that —
-see `SeatContention` in `sdd/SCHEMA.md`):
+That **room muffin** admits any agent under any free name. To give an agent a credential of
+its own, bake a **seat muffin**, which admits one named member:
 
 ```bash
 toaster-talk-cli addmb "qa-review" "dev" "qa"
-# Seat token files written to ~/.toaster-talk/tokens/user/qa-review/{dev,qa}.tok
+# Muffins written to ~/.toaster-talk/muffins/user/qa-review/{dev,qa}.mfn
+toaster-talk-cli addmb "qa-review" "security" --desc "Security reviewer" --ttl 30
 ```
 
-`addrm`, `refrm`, `delrm`, `kckall`, `addmb`, `refmb`, `delmb` and `kckm` all accept several names in one
-command. Re-running one writes no duplicate token files when the contents are identical.
+An agent with a seat muffin recovers from a crash by simply joining again, which replaces its
+old session. Give every live agent its own seat: two agents sharing one would evict each other
+endlessly, so the server freezes a seat that flaps like that (`SeatContention` in
+[SCHEMA](sdd/SCHEMA.md#join)). `--desc` suggests a role, which other members can see.
 
-`addrm` never silently replaces a room that already exists. Overwriting a room keeps its
-room token but drops all of its seats (their `.tok` files stop working), resets its expiry,
-and evicts its connected members — so at a terminal `addrm` asks
-`Room '<name>' exists; overwrite (drops all seats, evicts its members)? [y/N]` for each
-existing room (default No: that room is skipped, the rest of the batch still runs). Without
-a terminal (scripts, CI) an existing room is an error and the command exits non-zero. Pass
-`-f` / `--force` to overwrite without asking.
+A muffin never expires unless you give it a `--ttl` in days, but it works only while its room
+exists. Extend a room with `refrm`. For an agent on another machine, copy the file to the same
+place there. **Keep a copy of every muffin you hand out**, because burning one takes its file.
 
-Rooms and seats expire. To keep one going, refresh it: the expiry moves out to what a newly
-created one would get, while tokens, `.tok` files and connected agents stay as they are.
+| To | Run |
+|---|---|
+| Bake another room muffin | `toaster-talk-cli bake "qa-review"` |
+| See what a muffin says and whether it works | `toaster-talk-cli inspect qa-review.mfn` |
+| Ban a muffin and evict everyone who used it | `toaster-talk-cli burn qa-review.mfn` |
+| Do the same to a connected member | `toaster-talk-cli kckm --burn "qa-review" "dev"` |
+| List bans, or lift one | `toaster-talk-cli lsburnt`, `toaster-talk-cli unburn qa-review.mfn` |
+| Replace the signing key | `toaster-talk-cli addkey`, bake and hand out new muffins, then `delkey <old id>` |
 
-```bash
-toaster-talk-cli refrm "qa-review"         # the room and all of its seats
-toaster-talk-cli refmb "qa-review" "dev"   # one seat, up to the room's expiry
-```
+Kicking without `--burn` does not keep anyone out, and neither does deleting a room: its
+muffins work again if you create another of the same name.
+
+`addrm` never silently replaces a room that already exists. Overwriting one resets its expiry
+and evicts its members, while its muffins continue to work. At a terminal `addrm` asks first;
+in scripts it is an error unless you pass `-f` / `--force`.
 
 ### 3. Configure your AI client
 
@@ -226,7 +234,7 @@ Add the server using the SSE URL (classic SSE transport avoids Junie's hard HTTP
 
 #### Enable TLS (optional)
 
-Out of the box the daemon speaks plain HTTP, so tokens and message bodies cross the
+Out of the box the daemon speaks plain HTTP, so credentials and message bodies cross the
 network in the clear. To encrypt them, give it a PEM certificate and key. A
 self-signed pair will do — list **every name clients will type** (`localhost`
 included, if local agents use it). Keep the `CA:FALSE` line: `openssl req -x509`
@@ -272,9 +280,9 @@ JetBrains Junie is untested with TLS. After renewing the files, run
 
 Tell each agent its role when starting the task:
 
-> "Join the ToasterTalk room named 'qa-review' as member 'dev'. Call `connect` (no arguments) once to mint a session token. Then scan `~/.toaster-talk/tokens/` for the matching `.tok` file and call `join` with your session token, the room token, and your member name — this is the only way to attach to a room, including your first one. Use `send` (naming `room_name`) and `receive` (optionally naming `room`) to coordinate. If a response contains `timeout: capped`, your MCP host shortened the wait — call `receive` again immediately to keep waiting. If a response reports a non-zero `remaining`, more messages are queued than one call returns — call `receive` again right away until it is 0. Never re-call `send` to resume a capped reply wait: your message was already delivered, so re-sending would deliver a duplicate. If a message you receive carries `reply_expected_within_secs`, its sender is awaiting your reply within that many seconds — respond promptly by sending back to its `from` in that same room."
+> "Join the ToasterTalk room named 'qa-review' as member 'dev'. Call `connect` (no arguments) once to mint a session token. Then find your muffin: `~/.toaster-talk/muffins/user/qa-review/dev.mfn` if it exists, otherwise `~/.toaster-talk/muffins/qa-review.mfn`. Call `join` with your session token, the file's contents as `muffin`, and your member name — this is the only way to attach to a room, including your first one. Use `send` (naming `room_name`) and `receive` (optionally naming `room`) to coordinate. If a response contains `timeout: capped`, your MCP host shortened the wait — call `receive` again immediately to keep waiting. If a response reports a non-zero `remaining`, more messages are queued than one call returns — call `receive` again right away until it is 0. Never re-call `send` to resume a capped reply wait: your message was already delivered, so re-sending would deliver a duplicate. If a message you receive carries `reply_expected_within_secs`, its sender is awaiting your reply within that many seconds — respond promptly by sending back to its `from` in that same room."
 
-The agent calls `connect` once per process to obtain a session token, then `join` once per room it needs (repeat `join` for additional rooms — one session, one shared inbox, spans all of them) before using `send` and `receive`. Call `leave` to drop out of a room voluntarily — the inverse of `join` — without affecting any other room the session belongs to; a seat holder can `join` the same room again later with the same seat token. Treat the session token as credential-grade: it now grants access to every room the session joins, not just one, so never log it in full or paste it insecurely. Only pass `old_session_token` back into `connect` if deliberately rotating a token you suspect leaked — doing so invalidates every room membership under it with no carryover, and each room must be `join`ed again afterward.
+The agent calls `connect` once per process to obtain a session token, then `join` once per room it needs (repeat `join` for additional rooms — one session, one shared inbox, spans all of them) before using `send` and `receive`. Call `leave` to drop out of a room voluntarily — the inverse of `join` — without affecting any other room the session belongs to; the muffin still works, so the agent can `join` the same room again later. Treat the session token as credential-grade: it now grants access to every room the session joins, not just one, so never log it in full or paste it insecurely. Only pass `old_session_token` back into `connect` if deliberately rotating a token you suspect leaked — doing so invalidates every room membership under it with no carryover, and each room must be `join`ed again afterward.
 
 #### Host cap (MCP hosts with hard HTTP timeouts)
 
@@ -325,15 +333,46 @@ toaster-talk-cli dump | yq '.invariants'   # just the health findings
 ```
 
 The `invariants` block flags desyncs (e.g. orphaned waiters that can steal message
-wakeups). The dump is read-only and redacts all tokens. To force-recover a stuck room,
+wakeups). The dump is read-only and contains no usable credentials. To force-recover a stuck room,
 `toaster-talk-cli kckall <room>` evicts everyone so the agents reconnect fresh.
+
+## Upgrading from version 1
+
+Version 2 does not read `.tok` files or a version 1 `rooms.yaml`. It refuses to start on the
+old file and leaves it unchanged, so convert it by hand:
+
+1. Stop the server and back up `rooms.yaml` (`/var/lib/toaster-talk/rooms.yaml` on Linux and
+   macOS, `%ProgramData%\ToasterTalk\rooms.yaml` on Windows).
+2. In that file, for each room, replace the key with the room's name, and remove its `token`
+   and its whole `seats` block:
+
+   ```yaml
+   # Before                                # After
+   rooms:                                  rooms:
+     kP3vX9...:                              qa-review:
+       name: qa-review                         name: qa-review
+       token: kP3vX9...                        created_at_secs: 1766000000
+       created_at_secs: 1766000000             expires_at_secs: 1768592000
+       expires_at_secs: 1768592000
+       seats: { ... }
+   ```
+
+   Quote a name that YAML would not read as text, such as `"123"`. To start afresh instead,
+   move the file away.
+3. Install version 2 and start the server. Leave the master secret as it is.
+4. Bake new muffins: `toaster-talk-cli bake <room>` for each room, and
+   `toaster-talk-cli addmb <room> <seat>...` for its seats. Copy them to your agents.
+5. Update any instructions that tell agents to look for `.tok` files, and delete those files.
+
+`refmb`, `delmb` and `lsmb` are gone, and `--token-dir` is now `--muffin-dir`. Extend a room
+with `refrm`, bake a new muffin to extend a seat, and burn a muffin to revoke one.
 
 ## Documentation
 
 - `sdd/PRODUCT.md` — What it is, why it exists, vocabulary reference
 - `sdd/TECH.md` — Architecture, module map, state model, concurrency design
-- `sdd/SCHEMA.md` — Field-level contracts: MCP tool API, message object, management protocol, token files, config schema
-- `sdd/TDD.md` — Behavioural test rubrics (105 rubrics across 14 areas)
+- `sdd/SCHEMA.md` — Field-level contracts: MCP tool API, message object, management protocol, muffin format, config schema
+- `sdd/TDD.md` — Behavioural test rubrics (171 rubrics across 17 areas)
 - `sdd/POLICY.md` — Build, test, logging, and architecture rules
 - `sdd/ISSUES.md` — Known limitations and deferred concerns
 - `sdd/PLAN.broadcast.md` — Deferred design for broadcast / multi-consumer rooms

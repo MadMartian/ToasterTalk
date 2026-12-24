@@ -10,7 +10,7 @@ of truth for scenarios, expected dump signatures, and the probe brief template.
 - The dev instance is (or should be) running via `make dev-up`. Verify with
   `make dev-status`; if down, run `make dev-up` and wait for "UP on :6678".
 - Dev CLI (management): `target/release/toaster-talk-cli --socket
-  /tmp/toaster-talk-dev/mgmt.sock --token-dir target/dev-instance/tokens`
+  /tmp/toaster-talk-dev/mgmt.sock --muffin-dir target/dev-instance/muffins`
 - **Scratch space**: if you or a probe need to write ANY transient file — a
   throwaway script, curl/dump output, notes — it goes under
   `target/dev-instance/scratch/` (already created by `dev-up`, wiped by
@@ -41,7 +41,7 @@ of truth for scenarios, expected dump signatures, and the probe brief template.
 
 ## Finish
 - Summarize a table of scenario → PASS/FAIL → observed-vs-expected.
-- Clean up: `delmb` stray seats. Do NOT run `make dev-down` yourself unless asked —
+- Clean up: `kckall` the test rooms. Do NOT run `make dev-down` yourself unless asked —
   the operator's `make manual-test` target tears down after you exit.
 
 Keep probe prompts literal (no polling, no improvisation). Keep your report concise

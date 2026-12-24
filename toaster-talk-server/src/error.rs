@@ -5,13 +5,65 @@ pub enum Error {
     #[error("room not found: {0}")]
     RoomNotFound(String),
 
-    #[error("invalid room token")]
-    InvalidRoomToken,
+    #[error(
+        "muffin is not authentic: it was not baked by this server, has been altered, or was \
+         signed by a key that has since been removed. Ask the operator for a new one"
+    )]
+    MuffinNotAuthentic,
+
+    #[error("muffin is not valid yet: it becomes valid at {0}")]
+    MuffinNotStarted(String),
+
+    #[error("muffin has expired: it was valid until {0}")]
+    MuffinExpired(String),
+
+    #[error(
+        "this muffin is burnt: the operator has banned it, and trying again will not help. Ask \
+         the operator for another"
+    )]
+    MuffinBurnt,
+
+    #[error("no burnt muffin has the fingerprint {0}")]
+    NotBurnt(toaster_talk_common::muffin::Fingerprint),
+
+    #[error("this muffin is for the seat '{seat}': omit member_name or pass exactly that name")]
+    SeatNameMismatch { seat: String },
+
+    #[error("a room muffin admits any name: pass the member_name you want to use")]
+    MemberNameRequired,
+
+    #[error(transparent)]
+    InvalidDescription(#[from] toaster_talk_common::muffin::DescriptionError),
+
+    #[error("muffin TTL {given_days} days exceeds configured maximum {max_days} days")]
+    MuffinTtlExceeded { given_days: u64, max_days: u64 },
+
+    #[error(
+        "a muffin's TTL must be at least one day; leave it out for a muffin that never expires"
+    )]
+    MuffinTtlZero,
+
+    #[error("the start time has already passed; leave it out for a muffin that starts now")]
+    MuffinStartPassed,
+
+    #[error(transparent)]
+    MalformedMuffin(#[from] toaster_talk_common::muffin::MuffinError),
+
+    #[error("a key rotation is unfinished: remove key {0} with `delkey` first")]
+    RotationUnfinished(u8),
+
+    #[error("no key {0} on the keyring")]
+    KeyNotFound(u8),
+
+    #[error(
+        "key {0} is the one that signs and cannot be removed; add another with `addkey` first"
+    )]
+    KeySigns(u8),
 
     #[error("invalid or expired session token")]
     InvalidSessionToken,
 
-    #[error("this session has been displaced by an authoritative seat token; reconnect to obtain a new session")]
+    #[error("this session has been displaced by the holder of the seat's muffin; reconnect to obtain a new session")]
     Superseded,
 
     #[error("member name already in use in this room: {0}")]
@@ -45,16 +97,10 @@ pub enum Error {
     #[error("room TTL {given_days} days exceeds configured maximum {max_days} days")]
     RoomTtlExceeded { given_days: u64, max_days: u64 },
 
-    #[error("seat TTL {given_days} days exceeds the room's remaining lifetime of {max_days} days")]
-    SeatTtlExceeded { given_days: u64, max_days: u64 },
-
-    #[error("invalid or expired seat token")]
-    InvalidSeatToken,
-
     #[error(
         "seat '{member}' in room '{room}' is frozen for another {retry_after_secs}s: seat credential \
          contention detected (this seat was superseded repeatedly within a short window, which means \
-         two live agents are probably sharing one seat token). The current holder keeps the seat. Do \
+         two live agents are probably sharing one seat muffin). The current holder keeps the seat. Do \
          not retry in a loop and do not join under a different name; surface this to the operator, \
          who can clear the freeze with `kckm`"
     )]
@@ -63,12 +109,6 @@ pub enum Error {
         member: String,
         retry_after_secs: u64,
     },
-
-    #[error("no seat token registered for member '{0}' in this room")]
-    SeatNotFound(String),
-
-    #[error("seat token for member '{0}' has expired; create it again with `addmb`")]
-    SeatExpired(String),
 
     // Reserved for future enforcement when send validates sender/recipient room membership
     #[allow(dead_code)]
@@ -97,6 +137,13 @@ pub enum Error {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error(
+        "the room store was written by ToasterTalk 1, which kept room and seat tokens in it. \
+         Upgrade the file by hand, following \"Upgrading from version 1\" in the README, then \
+         start the server again. The file has not been changed"
+    )]
+    OldRoomStore,
 
     #[error("serialization error: {0}")]
     Serialization(String),

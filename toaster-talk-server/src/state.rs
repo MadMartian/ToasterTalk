@@ -1,6 +1,6 @@
 use crate::{
     error::Error,
-    rooms::{impl_str_newtype, RoomToken},
+    rooms::{impl_str_newtype, RoomName},
     tools::session_id,
 };
 use serde::{Deserialize, Serialize};
@@ -12,14 +12,17 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use toaster_talk_common::ct_str_eq;
+use toaster_talk_common::{
+    ct_str_eq,
+    muffin::{Fingerprint, Muffin},
+};
 use tokio::sync::{Mutex, Notify, RwLock};
 use uuid::Uuid;
 
 // ── SessionToken / MemberName ────────────────────────────────────────────────
 
 /// A session credential minted by `connect`. Newtype over `String` so the
-/// compiler rejects transposing it with a member name, room token, or seat token.
+/// compiler rejects transposing it with a room or member name.
 ///
 /// Credential-grade: `Debug` and `Display` print only the redacted 8-char
 /// [`session_id`] prefix, and there is deliberately no `Deref<Target = str>`, so
@@ -57,7 +60,7 @@ impl std::fmt::Debug for SessionToken {
 }
 
 /// A member's name within a room. Newtype over `String` so it cannot be
-/// transposed with a session token or room token.
+/// transposed with a session token or a muffin.
 ///
 /// [`MemberName::new`] is the only in-code constructor and enforces the
 /// member-name rules (non-empty, at most 40 chars, `[a-zA-Z0-9_-]`), so a name
@@ -107,15 +110,42 @@ impl std::fmt::Display for MemberName {
 ///
 /// The idle-TTL sweep exempts a member **iff** `auth == Seat`. Exemption is keyed
 /// on the auth *method*, never on the member's name: a member that joins via the
-/// unprivileged room-token path under a name that happens to collide with a
+/// unprivileged room-muffin path under a name that happens to collide with a
 /// reserved seat is still mortal. Keying on name would let such a squatter live
 /// forever while authenticated by the unprivileged mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMethod {
-    /// Authenticated with a plain room token — subject to the idle TTL.
-    RoomToken,
-    /// Authenticated with a reserved seat token — exempt from the idle TTL.
+    /// Joined with a room muffin — subject to the idle TTL.
+    Room,
+    /// Joined with a seat muffin — exempt from the idle TTL.
     Seat,
+}
+
+/// What a membership remembers of the muffin it joined with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admission {
+    pub auth: AuthMethod,
+    /// Burning the muffin evicts every membership that carries its fingerprint.
+    pub fingerprint: Fingerprint,
+    /// Removing the key evicts every membership whose muffin it signed.
+    pub key_id: u8,
+    /// The muffin's own expiration (Unix ms), for the record if it is burnt. A
+    /// connected member is not evicted when it passes.
+    pub expires_at_ms: Option<u64>,
+}
+
+impl From<&Muffin> for Admission {
+    fn from(muffin: &Muffin) -> Self {
+        Self {
+            auth: match muffin.payload().seat {
+                Some(_) => AuthMethod::Seat,
+                None => AuthMethod::Room,
+            },
+            fingerprint: muffin.fingerprint(),
+            key_id: muffin.payload().key_id,
+            expires_at_ms: muffin.payload().expires_at_ms,
+        }
+    }
 }
 
 /// Outcome of [`Inbox::try_push`].
@@ -135,13 +165,11 @@ pub enum PushOutcome {
 pub struct QueuedMessage {
     pub id: Uuid,
     pub from: MemberName,
-    /// The room this message was sent in — the token, not the display name (the
-    /// display name lives only in `RoomStore`; callers resolve it for the wire
-    /// response). Every message carries this because one session's inbox can be
+    /// The room this message was sent in. Every message carries this because one session's inbox can be
     /// shared across several rooms: it is both the tag a `receive`/send-with-reply
     /// room filter matches against, and the basis for tagging each delivered
     /// message with the room it came from (TDD 3.10).
-    pub room: RoomToken,
+    pub room: RoomName,
     pub body: String,
     pub enqueued_at: Instant,
     pub expires_at: Instant,
@@ -287,7 +315,7 @@ impl Inbox {
     pub async fn drain_valid_filtered(
         &self,
         now: Instant,
-        filter: impl Fn(&RoomToken) -> bool + Send + Sync,
+        filter: impl Fn(&RoomName) -> bool + Send + Sync,
     ) -> Vec<QueuedMessage> {
         self.drain_valid_filtered_capped(now, filter, usize::MAX)
             .await
@@ -309,7 +337,7 @@ impl Inbox {
     pub async fn drain_valid_filtered_capped(
         &self,
         now: Instant,
-        filter: impl Fn(&RoomToken) -> bool + Send + Sync,
+        filter: impl Fn(&RoomName) -> bool + Send + Sync,
         limit: usize,
     ) -> Drained {
         let limit = limit.max(1);
@@ -347,7 +375,7 @@ impl Inbox {
     }
 
     /// Seed this inbox with messages carried over from a superseded room
-    /// membership's shared inbox during a `join` seat-token supersede
+    /// membership's shared inbox during a `join` seat supersede
     /// (queue-transfer — ANTI-PATTERNS #11). Each message keeps its original
     /// `expires_at`, so TTL is preserved, not reset. Appends under the queue lock
     /// and always notifies: safe whether or not the inbox already has a live
@@ -375,7 +403,7 @@ impl Inbox {
     pub async fn wait_drain_until_filtered(
         &self,
         deadline: Instant,
-        filter: impl Fn(&RoomToken) -> bool + Send + Sync,
+        filter: impl Fn(&RoomName) -> bool + Send + Sync,
         limit: usize,
     ) -> Drained {
         loop {
@@ -426,11 +454,8 @@ impl Inbox {
     /// single room-membership is evicted but the owning session survives via its
     /// other rooms — rubric 10.16 applied per-room rather than to the whole shared
     /// inbox). Returns the count discarded.
-    pub async fn discard_room(&self, now: Instant, room_token: &RoomToken) -> usize {
-        let removed = self
-            .drain_valid_filtered(now, |r| r == room_token)
-            .await
-            .len();
+    pub async fn discard_room(&self, now: Instant, room: &RoomName) -> usize {
+        let removed = self.drain_valid_filtered(now, |r| r == room).await.len();
         removed
     }
 
@@ -495,27 +520,14 @@ impl Inbox {
     /// owns the `Arc`; a value of 1 means only `AppState::session_inboxes` holds
     /// the inbox — no room-membership `MemberState` and no `receive` sub-task is
     /// parked on it.
-    ///
-    /// `room_names` resolves each queued message's room token to a display name
-    /// (TDD 13.11 note: the dump should not force the operator to correlate raw
-    /// tokens by hand); a room absent from the map (e.g. deleted mid-flight) falls
-    /// back to a placeholder rather than failing the dump.
-    pub async fn snapshot(
-        &self,
-        now: Instant,
-        strong_count: usize,
-        room_names: &HashMap<RoomToken, String>,
-    ) -> InboxSnapshot {
+    pub async fn snapshot(&self, now: Instant, strong_count: usize) -> InboxSnapshot {
         let messages: Vec<MessageSnapshot> = {
             let q = self.queue.lock().await;
             q.iter()
                 .map(|m| MessageSnapshot {
                     id_prefix: m.id.to_string()[..8].to_string(),
                     from: m.from.clone(),
-                    room: room_names
-                        .get(&m.room)
-                        .cloned()
-                        .unwrap_or_else(|| "<unknown-room>".to_string()),
+                    room: m.room.clone(),
                     age_secs: now.saturating_duration_since(m.enqueued_at).as_secs(),
                     ttl_remaining_secs: m.expires_at.saturating_duration_since(now).as_secs(),
                 })
@@ -580,9 +592,10 @@ pub struct MemberState {
     /// the session as a whole, so an idle room is still reaped even while the
     /// agent is actively working in another.
     pub last_seen: Instant,
-    /// How this membership authenticated. Fixed for the membership's lifetime; the
-    /// idle TTL sweep exempts a member iff `auth == AuthMethod::Seat`.
-    pub auth: AuthMethod,
+    /// The muffin this membership joined with, fixed for the membership's lifetime.
+    pub admission: Admission,
+    /// Shown to the rest of the room: the agent's own description, else its muffin's.
+    pub description: Option<String>,
     /// The session's shared inbox — the same `Arc` as every other room membership
     /// belonging to this session, and as `AppState::session_inboxes[session_token]`.
     pub inbox: Arc<Inbox>,
@@ -599,16 +612,16 @@ pub struct RoomState {
 //
 // Read-only, redacted views of live in-memory state for the operator `DUMP`
 // command (TDD section 13). No field here ever carries a full token — sessions
-// are reduced to an 8-char prefix and room/seat tokens are omitted entirely.
+// are reduced to an 8-char prefix and no part of a muffin is included.
 
 /// One queued, undelivered message (TDD 13.4).
 pub struct MessageSnapshot {
     /// First 8 chars of the message UUID — enough to correlate, not the full id.
     pub id_prefix: String,
     pub from: MemberName,
-    /// Display name of the room this message was sent in — relevant now that one
-    /// shared inbox can hold messages from several rooms at once.
-    pub room: String,
+    /// The room this message was sent in — one shared inbox can hold messages from
+    /// several rooms at once.
+    pub room: RoomName,
     pub age_secs: u64,
     pub ttl_remaining_secs: u64,
 }
@@ -640,12 +653,12 @@ pub struct MemberSnapshot {
     pub session_in_map: bool,
     pub last_seen_secs: u64,
     pub registered_secs_ago: u64,
-    /// How the member authenticated: `"seat"` (idle-exempt) or `"room_token"`.
+    /// How the member authenticated: `"seat_muffin"` (idle-exempt) or `"room_muffin"`.
     pub auth_method: &'static str,
-    /// Seconds until idle eviction for a room-token member, or `None` when the
+    /// Seconds until idle eviction for a room-muffin member, or `None` when the
     /// member is exempt (seat-authed) and never idle-evicted.
     pub idle_countdown_secs: Option<u64>,
-    /// Seat-contention view for this (room, member) seat — `None` for room-token
+    /// Seat-contention view for this (room, member) seat — `None` for room-muffin
     /// members, which are never superseded.
     pub seat_contention: Option<SeatContentionSnapshot>,
 }
@@ -660,9 +673,9 @@ pub struct SeatContentionSnapshot {
     pub frozen_secs_remaining: Option<u64>,
 }
 
-/// A room and its members (TDD 13.2). The room token is never included.
+/// A room and its members (TDD 13.2).
 pub struct RoomSnapshot {
-    pub name: String,
+    pub name: RoomName,
     pub member_count: usize,
     pub members: Vec<MemberSnapshot>,
 }
@@ -697,9 +710,8 @@ pub struct DiagnosticSnapshot {
 
 // ── Membership resolution outcome ─────────────────────────────────────────────
 
-/// Outcome of resolving a `(session_token, room_token)` pair against live state.
-/// Kept token/name-agnostic so callers (which know the room's display name) can
-/// build the right `Error` variant themselves.
+/// Outcome of resolving a `(session_token, room)` pair against live state.
+/// Callers build the right `Error` variant themselves.
 pub enum MembershipCheck {
     /// The session holds a membership in this room, under this member name.
     Member(MemberName),
@@ -746,7 +758,7 @@ impl Default for SeatFlapPolicy {
     }
 }
 
-/// Per-seat (`room_token`, `member_name`) supersession history. Lives outside
+/// Per-seat (`room`, `member_name`) supersession history. Lives outside
 /// `MemberState` because every supersede replaces the `MemberState` — the history
 /// must outlive any one holder. Pruned by the TTL sweep once it is neither frozen
 /// nor carrying a supersession inside its window, so it never accumulates.
@@ -795,13 +807,13 @@ pub enum FlapOutcome {
 /// Lost on server restart — rooms persist via `RoomStore`.
 #[derive(Default)]
 pub struct AppState {
-    /// Keyed by room token (matches RoomStore key).
-    pub rooms: HashMap<RoomToken, RoomState>,
-    /// Keyed by session token → the set of rooms (as `(room_token, member_name)`
+    /// Keyed by room name, as `RoomStore` is.
+    pub rooms: HashMap<RoomName, RoomState>,
+    /// Keyed by session token → the set of rooms (as `(room, member_name)`
     /// pairs) that session currently belongs to. A session with an empty set is a
     /// valid, roomless session (fresh from `connect`, before any `join`) —
     /// distinct from a session token that doesn't exist in this map at all.
-    pub sessions: HashMap<SessionToken, HashSet<(RoomToken, MemberName)>>,
+    pub sessions: HashMap<SessionToken, HashSet<(RoomName, MemberName)>>,
     /// Keyed by session token → that session's one shared inbox. The canonical
     /// owner of the `Arc<Inbox>` cloned into every `MemberState.inbox` for that
     /// session's room memberships. Populated at `connect` (mint-only, roomless);
@@ -821,9 +833,9 @@ pub struct AppState {
     /// Session tokens that have been superseded by a seat-holder eviction.
     /// One-time delivery: the token is removed from this set on first `Superseded` error.
     pub superseded_sessions: HashSet<SessionToken>,
-    /// Seat-contention flap history keyed by `(room_token, member_name)`. Only
-    /// seat-token supersessions are recorded here; see [`SeatFlap`].
-    pub seat_flaps: HashMap<(RoomToken, MemberName), SeatFlap>,
+    /// Seat-contention flap history keyed by `(room, member_name)`. Only
+    /// seat-muffin supersessions are recorded here; see [`SeatFlap`].
+    pub seat_flaps: HashMap<(RoomName, MemberName), SeatFlap>,
 }
 
 pub type SharedAppState = Arc<RwLock<AppState>>;
@@ -855,11 +867,12 @@ impl AppState {
     /// is logged so the desync is visible.
     pub fn register_room_membership(
         &mut self,
-        room_token: RoomToken,
+        room: RoomName,
         member_name: MemberName,
         session_token: &SessionToken,
         now: Instant,
-        auth: AuthMethod,
+        admission: Admission,
+        description: Option<String>,
     ) {
         let inbox = match self.session_inboxes.get(session_token) {
             Some(ib) => ib.clone(),
@@ -880,18 +893,19 @@ impl AppState {
             member_name: member_name.clone(),
             registered_at: now,
             last_seen: now,
-            auth,
+            admission,
+            description,
             inbox,
         };
         self.rooms
-            .entry(room_token.clone())
+            .entry(room.clone())
             .or_default()
             .members
             .insert(member_name.clone(), member_state);
         self.sessions
             .entry(session_token.clone())
             .or_default()
-            .insert((room_token, member_name));
+            .insert((room, member_name));
     }
 
     /// Tear down an entire session: every room membership it holds is removed
@@ -907,8 +921,8 @@ impl AppState {
         let Some(memberships) = self.sessions.remove(session_token) else {
             return;
         };
-        for (room_token, member_name) in &memberships {
-            if let Some(rs) = self.rooms.get_mut(room_token.as_str()) {
+        for (room, member_name) in &memberships {
+            if let Some(rs) = self.rooms.get_mut(room) {
                 rs.members.remove(member_name);
             }
         }
@@ -932,7 +946,7 @@ impl AppState {
     /// of the API) without ever supplying `old_session_token`: every retry
     /// leaked a new orphaned `sessions`/`session_inboxes` entry. Measured
     /// against `ttl_secs` (the caller passes `member_idle_ttl_secs`, the same
-    /// clock as a room-token member's idle window) anchored on `connect` time —
+    /// clock as a room-muffin member's idle window) anchored on `connect` time —
     /// a roomless session has no room activity to re-anchor against. Safe to
     /// reap unconditionally: `handle_receive` rejects a roomless session before
     /// it ever parks (`NotJoinedAnyRoom`), so a session in this set can never be
@@ -982,15 +996,14 @@ impl AppState {
     /// teardown rule lives in exactly one place.
     async fn evict_one(
         &mut self,
-        room_name: &str,
+        room: &RoomName,
         member_name: &MemberName,
         session_token: &SessionToken,
-        room_token: &RoomToken,
         reason: &str,
     ) {
         let mut session_emptied = false;
         if let Some(set) = self.sessions.get_mut(session_token) {
-            set.remove(&(room_token.clone(), member_name.clone()));
+            set.remove(&(room.clone(), member_name.clone()));
             session_emptied = set.is_empty();
         }
 
@@ -1002,10 +1015,10 @@ impl AppState {
                 inbox.close().await;
             }
         } else if let Some(inbox) = self.session_inboxes.get(session_token) {
-            let discarded = inbox.discard_room(Instant::now(), room_token).await;
+            let discarded = inbox.discard_room(Instant::now(), room).await;
             if discarded > 0 {
                 tracing::debug!(
-                    room = %room_name,
+                    room = %room,
                     member = %member_name,
                     discarded,
                     "queued messages for the vacated room discarded (session survives via other rooms)"
@@ -1015,7 +1028,7 @@ impl AppState {
 
         let sid = session_id(session_token);
         tracing::warn!(
-            room = %room_name,
+            room = %room,
             member = %member_name,
             session = %sid,
             reason = %reason,
@@ -1028,74 +1041,96 @@ impl AppState {
     /// Returns `true` if found and evicted, `false` if room or member not found.
     pub async fn evict_member(
         &mut self,
-        room_token: &str,
-        room_name: &str,
+        room: &str,
         member_name: &MemberName,
         reason: &str,
     ) -> bool {
-        let member_state = match self.rooms.get_mut(room_token) {
+        let member_state = match self.rooms.get_mut(room) {
             Some(rs) => match rs.members.remove(member_name) {
                 Some(ms) => ms,
                 None => return false,
             },
             None => return false,
         };
-        let rt = RoomToken::from(room_token.to_string());
-        self.evict_one(
-            room_name,
-            member_name,
-            &member_state.session_token,
-            &rt,
-            reason,
-        )
-        .await;
+        let rt = RoomName::from(room);
+        self.evict_one(&rt, member_name, &member_state.session_token, reason)
+            .await;
         true
+    }
+
+    /// Evict every member, in any room, whose muffin was signed by key `key_id`.
+    /// Returns who was evicted, sorted.
+    pub async fn evict_by_key(&mut self, key_id: u8, reason: &str) -> Vec<(RoomName, MemberName)> {
+        self.evict_where(|admission| admission.key_id == key_id, reason)
+            .await
+    }
+
+    /// Evict every member who joined with one of these muffins, and forget any
+    /// contention over their seats. Returns who was evicted, sorted.
+    pub async fn evict_by_muffin(
+        &mut self,
+        fingerprints: &[Fingerprint],
+        reason: &str,
+    ) -> Vec<(RoomName, MemberName)> {
+        let evicted = self
+            .evict_where(
+                |admission| fingerprints.contains(&admission.fingerprint),
+                reason,
+            )
+            .await;
+        for (room, member) in &evicted {
+            self.clear_seat_flap(room, member, Instant::now());
+        }
+        evicted
+    }
+
+    async fn evict_where(
+        &mut self,
+        condemned: impl Fn(&Admission) -> bool,
+        reason: &str,
+    ) -> Vec<(RoomName, MemberName)> {
+        let mut victims: Vec<(RoomName, MemberName)> = Vec::new();
+        for (room, room_state) in &self.rooms {
+            for (member_name, member) in &room_state.members {
+                if condemned(&member.admission) {
+                    victims.push((room.clone(), member_name.clone()));
+                }
+            }
+        }
+        victims.sort();
+        for (room, member_name) in &victims {
+            self.evict_member(room, member_name, reason).await;
+        }
+        victims
     }
 
     /// Evict all members from a room without removing the room from app state.
     /// Returns the number of members evicted. No-op if the room is not in app state.
-    pub async fn evict_all_members(
-        &mut self,
-        room_token: &str,
-        room_name: &str,
-        reason: &str,
-    ) -> usize {
-        let members: Vec<(MemberName, MemberState)> = match self.rooms.get_mut(room_token) {
+    pub async fn evict_all_members(&mut self, room: &str, reason: &str) -> usize {
+        let members: Vec<(MemberName, MemberState)> = match self.rooms.get_mut(room) {
             Some(rs) => rs.members.drain().collect(),
             None => return 0,
         };
         let count = members.len();
-        let rt = RoomToken::from(room_token.to_string());
+        let rt = RoomName::from(room);
         for (member_name, member_state) in &members {
-            self.evict_one(
-                room_name,
-                member_name,
-                &member_state.session_token,
-                &rt,
-                reason,
-            )
-            .await;
+            self.evict_one(&rt, member_name, &member_state.session_token, reason)
+                .await;
         }
         count
     }
 
     /// Evict all members from a room and remove it from app state.
     /// Returns the number of members evicted. No-op if the room is not in app state.
-    pub async fn evict_room(&mut self, room_token: &str, room_name: &str, reason: &str) -> usize {
+    pub async fn evict_room(&mut self, room: &str, reason: &str) -> usize {
         // The room is gone, so is every seat in it: drop their contention history.
-        self.clear_room_seat_flaps(room_token);
-        if let Some(room_state) = self.rooms.remove(room_token) {
+        self.clear_room_seat_flaps(room);
+        if let Some(room_state) = self.rooms.remove(room) {
             let count = room_state.members.len();
-            let rt = RoomToken::from(room_token.to_string());
+            let rt = RoomName::from(room);
             for (member_name, member_state) in room_state.members {
-                self.evict_one(
-                    room_name,
-                    &member_name,
-                    &member_state.session_token,
-                    &rt,
-                    reason,
-                )
-                .await;
+                self.evict_one(&rt, &member_name, &member_state.session_token, reason)
+                    .await;
             }
             count
         } else {
@@ -1103,8 +1138,8 @@ impl AppState {
         }
     }
 
-    /// Evict the existing holder of a `(room, member_name)` seat-token collision
-    /// (`join`'s seat-token path — TDD 1b, 12.2) and mark the evicted session's
+    /// Evict the existing holder of a `(room, member_name)` seat collision
+    /// (`join`'s seat-muffin path — TDD 1b, 12.2) and mark the evicted session's
     /// one-time `Superseded` notice, but only if this was that session's *last*
     /// membership (see [`AppState::evict_one`]) — if the victim still holds other
     /// live rooms, this eviction stays scoped to the one room and no
@@ -1119,11 +1154,10 @@ impl AppState {
     /// *other* rooms are never touched. Empty if the member was not present.
     pub async fn evict_member_superseded(
         &mut self,
-        room_token: &str,
-        room_name: &str,
+        room: &str,
         member_name: &MemberName,
     ) -> Vec<QueuedMessage> {
-        let member_state = match self.rooms.get_mut(room_token) {
+        let member_state = match self.rooms.get_mut(room) {
             Some(rs) => match rs.members.remove(member_name) {
                 Some(ms) => ms,
                 None => return Vec::new(),
@@ -1132,7 +1166,7 @@ impl AppState {
         };
         let old_session_token = member_state.session_token.clone();
         let inbox = member_state.inbox.clone();
-        let rt = RoomToken::from(room_token.to_string());
+        let rt = RoomName::from(room);
 
         // Carry over ONLY the messages tagged for the room being vacated — the
         // rest (if any) belong to this session's other live rooms and must stay
@@ -1158,7 +1192,7 @@ impl AppState {
 
         let sid = session_id(&old_session_token);
         tracing::warn!(
-            room = %room_name,
+            room = %room,
             member = %member_name,
             session = %sid,
             session_torn_down = session_emptied,
@@ -1171,18 +1205,17 @@ impl AppState {
 
     // ── Seat-contention flap detection ────────────────────────────────────────
 
-    /// Remaining freeze on seat `(room_token, member_name)`, or `None` if it is not
+    /// Remaining freeze on seat `(room, member_name)`, or `None` if it is not
     /// frozen. A freeze that has lapsed is cleared here (along with its window, so
     /// counting restarts from zero) and logged — the lazy half of expiry; the TTL
     /// sweep's [`AppState::prune_seat_flaps`] is the other.
     pub fn seat_freeze_remaining(
         &mut self,
-        room_token: &str,
-        room_name: &str,
+        room: &str,
         member_name: &MemberName,
         now: Instant,
     ) -> Option<Duration> {
-        let key = (RoomToken::from(room_token.to_string()), member_name.clone());
+        let key = (RoomName::from(room), member_name.clone());
         let flap = self.seat_flaps.get_mut(&key)?;
         flap.frozen_until?;
         if let Some(rem) = flap.frozen_remaining(now) {
@@ -1191,27 +1224,26 @@ impl AppState {
         flap.frozen_until = None;
         flap.supersedes.clear();
         tracing::info!(
-            room = %room_name,
+            room = %room,
             member = %member_name,
-            "seat contention freeze lapsed — superseding seat-token joins accepted again"
+            "seat contention freeze lapsed — superseding seat joins accepted again"
         );
         None
     }
 
-    /// Record one seat-token supersession of `(room_token, member_name)` at `now`
+    /// Record one seat-muffin supersession of `(room, member_name)` at `now`
     /// and, if it pushes the in-window count over `policy.threshold`, freeze the
     /// seat for `policy.hold_down` and emit the contention WARN. Cheap: one map
     /// entry and a deque that never holds more than `threshold + 1` instants per
     /// window, because the freeze stops further supersessions.
     pub fn record_seat_supersede(
         &mut self,
-        room_token: &str,
-        room_name: &str,
+        room: &str,
         member_name: &MemberName,
         now: Instant,
         policy: SeatFlapPolicy,
     ) -> FlapOutcome {
-        let key = (RoomToken::from(room_token.to_string()), member_name.clone());
+        let key = (RoomName::from(room), member_name.clone());
         let flap = self.seat_flaps.entry(key).or_insert_with(|| SeatFlap {
             supersedes: VecDeque::new(),
             last_supersede: now,
@@ -1232,16 +1264,16 @@ impl AppState {
         if policy.threshold > 0 && count > policy.threshold as usize {
             flap.frozen_until = Some(now + policy.hold_down);
             tracing::warn!(
-                room = %room_name,
+                room = %room,
                 member = %member_name,
                 supersedes_in_window = count,
                 window_secs = policy.window.as_secs(),
                 threshold = policy.threshold,
                 hold_down_secs = policy.hold_down.as_secs(),
-                "seat credential contention — possible shared token: seat superseded too often; \
-                 freezing it (the current holder keeps the seat; further superseding seat-token \
+                "seat credential contention — possible shared muffin: seat superseded too often; \
+                 freezing it (the current holder keeps the seat; further superseding seat \
                  joins are rejected with SeatContention until the hold-down lapses or an operator \
-                 runs kckm/kckall/delmb for this member)"
+                 runs kckm, kckall or burn for this member)"
             );
             FlapOutcome::Frozen {
                 count,
@@ -1249,7 +1281,7 @@ impl AppState {
             }
         } else {
             tracing::debug!(
-                room = %room_name,
+                room = %room,
                 member = %member_name,
                 supersedes_in_window = count,
                 threshold = policy.threshold,
@@ -1261,13 +1293,8 @@ impl AppState {
 
     /// Operator clear: drop the contention history (and any freeze) for one seat.
     /// Returns `true` if the seat was frozen at the time.
-    pub fn clear_seat_flap(
-        &mut self,
-        room_token: &str,
-        member_name: &MemberName,
-        now: Instant,
-    ) -> bool {
-        let key = (RoomToken::from(room_token.to_string()), member_name.clone());
+    pub fn clear_seat_flap(&mut self, room: &str, member_name: &MemberName, now: Instant) -> bool {
+        let key = (RoomName::from(room), member_name.clone());
         self.seat_flaps
             .remove(&key)
             .is_some_and(|f| f.frozen_remaining(now).is_some())
@@ -1275,9 +1302,8 @@ impl AppState {
 
     /// Drop the contention history of every seat in a room (room deleted/expired,
     /// or `kckall`).
-    pub fn clear_room_seat_flaps(&mut self, room_token: &str) {
-        self.seat_flaps
-            .retain(|(rt, _), _| rt.as_str() != room_token);
+    pub fn clear_room_seat_flaps(&mut self, room: &str) {
+        self.seat_flaps.retain(|(r, _), _| r.as_str() != room);
     }
 
     /// TTL sweep: drop every history that is neither frozen nor holding a
@@ -1302,12 +1328,12 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// All `(room_token, member_name)` pairs a session belongs to, or `None` if
+    /// All `(room, member_name)` pairs a session belongs to, or `None` if
     /// the session token itself does not resolve.
     pub fn session_memberships(
         &self,
         token: &SessionToken,
-    ) -> Option<&HashSet<(RoomToken, MemberName)>> {
+    ) -> Option<&HashSet<(RoomName, MemberName)>> {
         self.sessions
             .get_key_value(token)
             .filter(|(stored, _)| ct_str_eq(stored.as_str(), token.as_str()))
@@ -1340,50 +1366,46 @@ impl AppState {
     }
 
     /// Resolve whether `session_token` currently holds a membership in
-    /// `room_token`. Consumes a one-time `Superseded` notice if pending. Does not
+    /// `room`. Consumes a one-time `Superseded` notice if pending. Does not
     /// borrow `self.rooms` — callers needing the `RoomState` too should follow up
-    /// with a separate `self.rooms.get_mut(room_token)` (see
+    /// with a separate `self.rooms.get_mut(room)` (see
     /// [`AppState::room_membership_mut`]).
     pub fn check_room_membership(
         &mut self,
         session_token: &SessionToken,
-        room_token: &str,
+        room: &str,
     ) -> MembershipCheck {
         if self.superseded_sessions.remove(session_token) {
             return MembershipCheck::Superseded;
         }
         match self.session_memberships(session_token) {
             None => MembershipCheck::InvalidSession,
-            Some(set) => match set.iter().find(|(rt, _)| rt.as_str() == room_token) {
+            Some(set) => match set.iter().find(|(r, _)| r.as_str() == room) {
                 Some((_, member_name)) => MembershipCheck::Member(member_name.clone()),
                 None => MembershipCheck::NotMember,
             },
         }
     }
 
-    /// Validate that `session_token` belongs to `room_token` and return both the
+    /// Validate that `session_token` belongs to `room` and return both the
     /// resolved member name and a mutable reference to that room's `RoomState`.
-    /// `room_name` is used only to build a friendly [`Error::NotConnectedToRoom`]
-    /// — state.rs deals in tokens, so the caller (who resolved the name from the
-    /// store in the first place) supplies it for the error message.
     ///
     /// Replaces the old single-room `room_for_session_mut` now that a session can
     /// belong to more than one room (`send`, `members`).
     pub fn room_membership_mut(
         &mut self,
         session_token: &SessionToken,
-        room_token: &str,
-        room_name: &str,
+        room: &str,
     ) -> Result<(MemberName, &mut RoomState), Error> {
-        match self.check_room_membership(session_token, room_token) {
+        match self.check_room_membership(session_token, room) {
             MembershipCheck::Superseded => Err(Error::Superseded),
             MembershipCheck::InvalidSession => Err(Error::InvalidSessionToken),
-            MembershipCheck::NotMember => Err(Error::NotConnectedToRoom(room_name.to_string())),
+            MembershipCheck::NotMember => Err(Error::NotConnectedToRoom(room.to_string())),
             MembershipCheck::Member(member_name) => {
                 let room_state = self
                     .rooms
-                    .get_mut(room_token)
-                    .ok_or_else(|| Error::RoomNotFound(room_token.to_string()))?;
+                    .get_mut(room)
+                    .ok_or_else(|| Error::RoomNotFound(room.to_string()))?;
                 Ok((member_name, room_state))
             }
         }
@@ -1394,17 +1416,17 @@ impl AppState {
     /// **completion** of an activity that touched specifically this room (`send`,
     /// `members`, or a room-*filtered* `receive`/send-with-reply reply-wait) —
     /// see [`AppState::touch_all_memberships`] for the room-omitted `receive` case.
-    pub fn touch_membership(&mut self, session_token: &SessionToken, room_token: &str) {
+    pub fn touch_membership(&mut self, session_token: &SessionToken, room: &str) {
         let Some(set) = self.sessions.get(session_token) else {
             return;
         };
-        let Some((_, member_name)) = set.iter().find(|(rt, _)| rt.as_str() == room_token) else {
+        let Some((_, member_name)) = set.iter().find(|(r, _)| r.as_str() == room) else {
             return;
         };
         let member_name = member_name.clone();
         if let Some(member) = self
             .rooms
-            .get_mut(room_token)
+            .get_mut(room)
             .and_then(|rs| rs.members.get_mut(&member_name))
         {
             member.last_seen = Instant::now();
@@ -1431,10 +1453,10 @@ impl AppState {
             return;
         };
         let now = Instant::now();
-        for (room_token, member_name) in &set {
+        for (room, member_name) in &set {
             if let Some(member) = self
                 .rooms
-                .get_mut(room_token.as_str())
+                .get_mut(room)
                 .and_then(|rs| rs.members.get_mut(member_name))
             {
                 member.last_seen = now;
@@ -1443,14 +1465,13 @@ impl AppState {
     }
 
     /// Build a read-only, redacted diagnostic snapshot of all live state
-    /// (TDD section 13). `room_names` maps room tokens to display names so the
-    /// dump can show room names without ever emitting room tokens; a room present
-    /// here but absent from `room_names` is itself flagged as an invariant
-    /// violation (orphaned room). Mutates nothing.
+    /// (TDD section 13). `live_rooms` is the set of rooms in the store; a room
+    /// registered here but absent from it is flagged as an invariant violation
+    /// (orphaned room). Mutates nothing.
     pub async fn diagnostic_snapshot(
         &self,
         now: Instant,
-        room_names: &HashMap<RoomToken, String>,
+        live_rooms: &HashSet<RoomName>,
         member_idle_ttl_secs: u64,
         seat_idle_ttl_secs: u64,
     ) -> DiagnosticSnapshot {
@@ -1458,16 +1479,13 @@ impl AppState {
         let mut invariants = Vec::new();
 
         // Deterministic ordering for stable, diffable output.
-        let mut room_entries: Vec<(&RoomToken, &RoomState)> = self.rooms.iter().collect();
-        room_entries.sort_by(|a, b| room_names.get(a.0).cmp(&room_names.get(b.0)));
+        let mut room_entries: Vec<(&RoomName, &RoomState)> = self.rooms.iter().collect();
+        room_entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
 
-        for (room_token, room_state) in &room_entries {
-            let room_label = room_names.get(*room_token).cloned();
-            let display_name =
-                room_label.unwrap_or_else(|| "<orphaned-room (not in store)>".to_string());
-            if !room_names.contains_key(*room_token) {
+        for (room, room_state) in &room_entries {
+            if !live_rooms.contains(*room) {
                 invariants.push(format!(
-                    "ERROR: room '{display_name}' is registered in app state but has no entry \
+                    "ERROR: room '{room}' is registered in app state but has no entry \
                      in the room store (orphaned room)"
                 ));
             }
@@ -1480,30 +1498,30 @@ impl AppState {
                 let session_in_map = self
                     .sessions
                     .get(&member.session_token)
-                    .map(|set| set.contains(&((*room_token).clone(), member_name.clone())))
+                    .map(|set| set.contains(&((*room).clone(), member_name.clone())))
                     .unwrap_or(false);
                 if !session_in_map {
                     invariants.push(format!(
-                        "ERROR: member '{member_name}' in room '{display_name}' has a session \
+                        "ERROR: member '{member_name}' in room '{room}' has a session \
                          token that does not round-trip through the session map"
                     ));
                 }
 
                 let last_seen_secs = now.saturating_duration_since(member.last_seen).as_secs();
-                // Countdown to idle eviction. Room-token members always count down;
+                // Countdown to idle eviction. Room-muffin members always count down;
                 // seat members count down against the dead-seat reaper when it is
                 // enabled (`seat_idle_ttl_secs > 0`) and show `exempt` only when it is
                 // disabled — so a reapable seat is never mislabelled "exempt" in the
                 // dump. A negative remainder (already past the deadline) saturates to
                 // 0 — reaped on the next sweep.
-                let (auth_method, idle_countdown_secs) = match member.auth {
+                let (auth_method, idle_countdown_secs) = match member.admission.auth {
                     AuthMethod::Seat => (
-                        "seat",
+                        "seat_muffin",
                         (seat_idle_ttl_secs > 0)
                             .then(|| seat_idle_ttl_secs.saturating_sub(last_seen_secs)),
                     ),
-                    AuthMethod::RoomToken => (
-                        "room_token",
+                    AuthMethod::Room => (
+                        "room_muffin",
                         Some(member_idle_ttl_secs.saturating_sub(last_seen_secs)),
                     ),
                 };
@@ -1518,10 +1536,8 @@ impl AppState {
                         .as_secs(),
                     auth_method,
                     idle_countdown_secs,
-                    seat_contention: (member.auth == AuthMethod::Seat).then(|| {
-                        let flap = self
-                            .seat_flaps
-                            .get(&((*room_token).clone(), member_name.clone()));
+                    seat_contention: (member.admission.auth == AuthMethod::Seat).then(|| {
+                        let flap = self.seat_flaps.get(&((*room).clone(), member_name.clone()));
                         SeatContentionSnapshot {
                             recent_supersedes: flap.map_or(0, |f| f.recent_count(now)),
                             last_supersede_secs_ago: flap
@@ -1536,7 +1552,7 @@ impl AppState {
             }
 
             rooms.push(RoomSnapshot {
-                name: display_name,
+                name: (*room).clone(),
                 member_count: room_state.members.len(),
                 members: member_snaps,
             });
@@ -1551,13 +1567,7 @@ impl AppState {
             let memberships_set = &self.sessions[session_token];
             let mut memberships: Vec<String> = memberships_set
                 .iter()
-                .map(|(room_token, member_name)| {
-                    let room_label = room_names
-                        .get(room_token)
-                        .cloned()
-                        .unwrap_or_else(|| "<orphaned-room>".to_string());
-                    format!("{room_label}/{member_name}")
-                })
+                .map(|(room, member_name)| format!("{room}/{member_name}"))
                 .collect();
             memberships.sort();
 
@@ -1582,13 +1592,13 @@ impl AppState {
                 }
             };
 
-            // Every (room_token, member_name) pair claimed for this session must
+            // Every (room, member_name) pair claimed for this session must
             // resolve to a live MemberState whose own session_token matches — the
             // desync class behind "listening but nothing arrives".
-            for (room_token, member_name) in memberships_set {
+            for (room, member_name) in memberships_set {
                 let resolves = self
                     .rooms
-                    .get(room_token)
+                    .get(room)
                     .and_then(|rs| rs.members.get(member_name))
                     .map(|m| ct_str_eq(m.session_token.as_str(), session_token.as_str()))
                     .unwrap_or(false);
@@ -1601,7 +1611,7 @@ impl AppState {
             }
 
             let strong_count = Arc::strong_count(inbox);
-            let snap = inbox.snapshot(now, strong_count, room_names).await;
+            let snap = inbox.snapshot(now, strong_count).await;
 
             // Structural baseline: `session_inboxes` holds one clone, and every
             // room membership sharing this inbox (`MemberState.inbox`) holds
@@ -1747,20 +1757,17 @@ mod newtype_tests {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
-    use crate::test_support::mn;
+    use crate::test_support::{admission, mn};
 
-    fn rt(s: &str) -> RoomToken {
-        RoomToken::from(s.to_string())
+    fn rt(s: &str) -> RoomName {
+        RoomName::from(s)
     }
 
-    fn names(pairs: &[(&str, &str)]) -> HashMap<RoomToken, String> {
-        pairs
-            .iter()
-            .map(|(tok, name)| (rt(tok), name.to_string()))
-            .collect()
+    fn live(rooms: &[&str]) -> HashSet<RoomName> {
+        rooms.iter().map(|r| rt(r)).collect()
     }
 
-    fn msg(room: RoomToken) -> QueuedMessage {
+    fn msg(room: RoomName) -> QueuedMessage {
         let now = Instant::now();
         QueuedMessage {
             id: Uuid::new_v4(),
@@ -1777,7 +1784,7 @@ mod diagnostic_tests {
     /// seeded with `messages`, mirroring `connect` + `join`.
     async fn register_one_room(
         app: &mut AppState,
-        room_token: &str,
+        room: &str,
         member: &str,
         session_token: &str,
         now: Instant,
@@ -1787,7 +1794,14 @@ mod diagnostic_tests {
         let session_token = SessionToken::from(session_token);
         let inbox = app.register_session(session_token.clone());
         inbox.seed(messages).await;
-        app.register_room_membership(rt(room_token), mn(member), &session_token, now, auth);
+        app.register_room_membership(
+            rt(room),
+            mn(member),
+            &session_token,
+            now,
+            admission(auth),
+            None,
+        );
     }
 
     /// TDD 13.2/13.3/13.4/13.5: the snapshot includes every room, member, inbox
@@ -1798,17 +1812,17 @@ mod diagnostic_tests {
         let now = Instant::now();
         register_one_room(
             &mut app,
-            "room-token-AAAA",
+            "myroom",
             "alice",
             "session-secret-token-1234567890",
             now,
-            AuthMethod::RoomToken,
-            vec![msg(rt("room-token-AAAA"))],
+            AuthMethod::Room,
+            vec![msg(rt("myroom"))],
         )
         .await;
 
-        let name_map = names(&[("room-token-AAAA", "myroom")]);
-        let snap = app.diagnostic_snapshot(now, &name_map, 1800, 0).await;
+        let live_rooms = live(&["myroom"]);
+        let snap = app.diagnostic_snapshot(now, &live_rooms, 1800, 0).await;
 
         assert_eq!(snap.rooms.len(), 1);
         let room = &snap.rooms[0];
@@ -1851,18 +1865,26 @@ mod diagnostic_tests {
         let session = &SessionToken::from("shared-session-token");
 
         let inbox = app.register_session(session.clone());
-        inbox.seed(vec![msg(rt("rt-a")), msg(rt("rt-b"))]).await;
-        app.register_room_membership(rt("rt-a"), mn("alice"), session, now, AuthMethod::RoomToken);
+        inbox.seed(vec![msg(rt("room-a")), msg(rt("room-b"))]).await;
         app.register_room_membership(
-            rt("rt-b"),
+            rt("room-a"),
+            mn("alice"),
+            session,
+            now,
+            admission(AuthMethod::Room),
+            None,
+        );
+        app.register_room_membership(
+            rt("room-b"),
             mn("alice2"),
             session,
             now,
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
 
-        let name_map = names(&[("rt-a", "room-a"), ("rt-b", "room-b")]);
-        let snap = app.diagnostic_snapshot(now, &name_map, 1800, 0).await;
+        let live_rooms = live(&["room-a", "room-b"]);
+        let snap = app.diagnostic_snapshot(now, &live_rooms, 1800, 0).await;
 
         assert_eq!(snap.rooms.len(), 2);
         // Only one session-level entry exists, not one per room.
@@ -1887,15 +1909,20 @@ mod diagnostic_tests {
         let session = &SessionToken::from("sess-aaaa");
         let inbox = app.register_session(session.clone());
         inbox.claim_receive(); // active_gen set, but no receiver Arc clone exists
-        app.register_room_membership(rt("rt"), mn("alice"), session, now, AuthMethod::RoomToken);
+        app.register_room_membership(
+            rt("rt"),
+            mn("alice"),
+            session,
+            now,
+            admission(AuthMethod::Room),
+            None,
+        );
         // Drop the constructor's own returned handle — only the structural
         // baseline (session_inboxes + this one MemberState) should remain, same
         // as no live parker holding an extra clone.
         drop(inbox);
 
-        let snap = app
-            .diagnostic_snapshot(now, &names(&[("rt", "room")]), 1800, 0)
-            .await;
+        let snap = app.diagnostic_snapshot(now, &live(&["rt"]), 1800, 0).await;
 
         let s = &snap.sessions[0];
         assert!(s.inbox.receive_active);
@@ -1921,7 +1948,7 @@ mod diagnostic_tests {
             .insert("ghost-session".into(), Inbox::new());
 
         let snap = app
-            .diagnostic_snapshot(Instant::now(), &HashMap::new(), 1800, 0)
+            .diagnostic_snapshot(Instant::now(), &HashSet::new(), 1800, 0)
             .await;
 
         assert_eq!(snap.session_map_size, 1);
@@ -1947,14 +1974,19 @@ mod diagnostic_tests {
         // no in-flight sender to explain them.
         let _orphan_a = inbox.clone();
         let _orphan_b = inbox.clone();
-        app.register_room_membership(rt("rt"), mn("alice"), session, now, AuthMethod::RoomToken);
+        app.register_room_membership(
+            rt("rt"),
+            mn("alice"),
+            session,
+            now,
+            admission(AuthMethod::Room),
+            None,
+        );
         // Drop the constructor's own returned handle so only the two orphans
         // sit beyond the structural baseline (session_inboxes + MemberState).
         drop(inbox);
 
-        let snap = app
-            .diagnostic_snapshot(now, &names(&[("rt", "room")]), 1800, 0)
-            .await;
+        let snap = app.diagnostic_snapshot(now, &live(&["rt"]), 1800, 0).await;
 
         let s = &snap.sessions[0];
         assert!(!s.inbox.receive_active);
@@ -1982,11 +2014,16 @@ mod diagnostic_tests {
         let _sender_clone_a = inbox.clone();
         let _sender_clone_b = inbox.clone();
         let _guard = ReplyWaitGuard::new(inbox.clone());
-        app.register_room_membership(rt("rt"), mn("alice"), session, now, AuthMethod::RoomToken);
+        app.register_room_membership(
+            rt("rt"),
+            mn("alice"),
+            session,
+            now,
+            admission(AuthMethod::Room),
+            None,
+        );
 
-        let snap = app
-            .diagnostic_snapshot(now, &names(&[("rt", "room")]), 1800, 0)
-            .await;
+        let snap = app.diagnostic_snapshot(now, &live(&["rt"]), 1800, 0).await;
 
         let s = &snap.sessions[0];
         assert!(!s.inbox.receive_active);
@@ -2010,18 +2047,23 @@ mod diagnostic_tests {
         let now = Instant::now();
         let session = &SessionToken::from("sess");
         app.register_session(session.clone());
-        app.register_room_membership(rt("rt"), mn("seatholder"), session, now, AuthMethod::Seat);
+        app.register_room_membership(
+            rt("rt"),
+            mn("seatholder"),
+            session,
+            now,
+            admission(AuthMethod::Seat),
+            None,
+        );
 
         // Reaper enabled (3600s) → seat shows a countdown (mortal), not exempt.
         let snap = app
-            .diagnostic_snapshot(now, &names(&[("rt", "room")]), 1800, 3600)
+            .diagnostic_snapshot(now, &live(&["rt"]), 1800, 3600)
             .await;
         assert_eq!(snap.rooms[0].members[0].idle_countdown_secs, Some(3600));
 
         // Reaper disabled (0) → seat shows exempt (None).
-        let snap = app
-            .diagnostic_snapshot(now, &names(&[("rt", "room")]), 1800, 0)
-            .await;
+        let snap = app.diagnostic_snapshot(now, &live(&["rt"]), 1800, 0).await;
         assert_eq!(snap.rooms[0].members[0].idle_countdown_secs, None);
     }
 
@@ -2033,7 +2075,7 @@ mod diagnostic_tests {
             .insert("superseded-token-xyz".into());
 
         let snap = app
-            .diagnostic_snapshot(Instant::now(), &HashMap::new(), 1800, 0)
+            .diagnostic_snapshot(Instant::now(), &HashSet::new(), 1800, 0)
             .await;
 
         assert_eq!(
@@ -2046,11 +2088,11 @@ mod diagnostic_tests {
 #[cfg(test)]
 mod eviction_tests {
     use super::*;
-    use crate::test_support::mn;
+    use crate::test_support::{admission, mn};
     use crate::tools::receive::{park_on_inbox, ParkOutcome};
 
-    fn rt(s: &str) -> RoomToken {
-        RoomToken::from(s.to_string())
+    fn rt(s: &str) -> RoomName {
+        RoomName::from(s)
     }
 
     /// Spawn a long-deadline `park_on_inbox` on `inbox` and give it time to claim
@@ -2099,11 +2141,12 @@ mod eviction_tests {
             mn("alice"),
             &"sess".into(),
             Instant::now(),
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
 
         assert!(
-            app.evict_member("rt", "room", &mn("alice"), "kicked by operator")
+            app.evict_member("rt", &mn("alice"), "kicked by operator")
                 .await
         );
         assert_aborted_promptly(handle).await;
@@ -2121,10 +2164,11 @@ mod eviction_tests {
             mn("alice"),
             &"sess".into(),
             Instant::now(),
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
 
-        assert_eq!(app.evict_all_members("rt", "room", "room kicked").await, 1);
+        assert_eq!(app.evict_all_members("rt", "room kicked").await, 1);
         assert_aborted_promptly(handle).await;
     }
 
@@ -2141,11 +2185,11 @@ mod eviction_tests {
             mn("alice"),
             &"sess".into(),
             Instant::now(),
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
 
-        app.evict_member_superseded("rt", "room", &mn("alice"))
-            .await;
+        app.evict_member_superseded("rt", &mn("alice")).await;
         assert_aborted_promptly(handle).await;
     }
 
@@ -2162,20 +2206,19 @@ mod eviction_tests {
             mn("alice"),
             &"sess".into(),
             Instant::now(),
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
         app.register_room_membership(
             rt("room-b"),
             mn("alice2"),
             &"sess".into(),
             Instant::now(),
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
 
-        assert!(
-            app.evict_member("room-a", "room-a", &mn("alice"), "kicked")
-                .await
-        );
+        assert!(app.evict_member("room-a", &mn("alice"), "kicked").await);
 
         // The session survives via room-b.
         assert!(app.session_exists(&"sess".into()));
@@ -2204,14 +2247,16 @@ mod eviction_tests {
             mn("alice"),
             &"sess".into(),
             Instant::now(),
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
         app.register_room_membership(
             rt("room-b"),
             mn("alice2"),
             &"sess".into(),
             Instant::now(),
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
 
         // A short deadline (rather than park()'s 3600s) so the test can observe a
@@ -2233,10 +2278,7 @@ mod eviction_tests {
 
         // Evict room-a — the room the parked receive's own member belongs to —
         // while room-b survives under the same session.
-        assert!(
-            app.evict_member("room-a", "room-a", &mn("alice"), "kicked")
-                .await
-        );
+        assert!(app.evict_member("room-a", &mn("alice"), "kicked").await);
 
         // The wait must NOT be preempted by this partial eviction: it keeps running
         // and returns only once its own (short) deadline elapses.
@@ -2287,20 +2329,19 @@ mod eviction_tests {
             mn("alice"),
             &"sess".into(),
             now,
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
         app.register_room_membership(
             rt("room-b"),
             mn("alice2"),
             &"sess".into(),
             now,
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
 
-        assert!(
-            app.evict_member("room-a", "room-a", &mn("alice"), "kicked")
-                .await
-        );
+        assert!(app.evict_member("room-a", &mn("alice"), "kicked").await);
 
         let remaining = inbox.drain_valid(Instant::now()).await;
         assert_eq!(remaining.len(), 1, "only room-b's message should survive");
@@ -2311,14 +2352,14 @@ mod eviction_tests {
 #[cfg(test)]
 mod inbox_close_tests {
     use super::*;
-    use crate::test_support::mn;
+    use crate::test_support::{admission, mn};
 
     fn msg() -> QueuedMessage {
         let now = Instant::now();
         QueuedMessage {
             id: Uuid::new_v4(),
             from: mn("bob"),
-            room: RoomToken::from("rt".to_string()),
+            room: RoomName::from("rt"),
             body: "hi".into(),
             enqueued_at: now,
             expires_at: now + Duration::from_secs(60),
@@ -2380,15 +2421,16 @@ mod inbox_close_tests {
         let mut app = AppState::default();
         let inbox = app.register_session("sess".into());
         app.register_room_membership(
-            RoomToken::from("rt".to_string()),
+            RoomName::from("rt"),
             mn("alice"),
             &"sess".into(),
             Instant::now(),
-            AuthMethod::RoomToken,
+            admission(AuthMethod::Room),
+            None,
         );
 
         assert!(!inbox.is_closed());
-        assert!(app.evict_member("rt", "room", &mn("alice"), "kicked").await);
+        assert!(app.evict_member("rt", &mn("alice"), "kicked").await);
         assert!(inbox.is_closed(), "eviction must close the member's inbox");
         assert_eq!(inbox.try_push(msg(), 100).await, PushOutcome::Closed);
     }
@@ -2404,7 +2446,7 @@ mod drain_cap_tests {
         QueuedMessage {
             id: Uuid::new_v4(),
             from: mn("bob"),
-            room: RoomToken::from(room.to_string()),
+            room: RoomName::from(room),
             body: body.into(),
             enqueued_at: now,
             expires_at: now + ttl,
@@ -2458,7 +2500,7 @@ mod drain_cap_tests {
                 msg_at("a", "a2", LIVE),
             ])
             .await;
-        let a = RoomToken::from("a".to_string());
+        let a = RoomName::from("a");
         let d = inbox
             .drain_valid_filtered_capped(Instant::now(), |r| r == &a, 1)
             .await;

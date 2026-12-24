@@ -15,7 +15,7 @@ You can expect an acknowledgement within a few days. Please allow time for a fix
 
 Reports of particular interest:
 
-- Authentication bypass (room tokens, seat tokens, session tokens, HMAC token generation)
+- Authentication bypass (muffins and their signatures, the keyring, burning, session tokens)
 - Cross-room or cross-session message disclosure
 - Privilege escalation via the management socket (Unix domain socket) or named pipe (Windows)
 - Denial of service against the daemon from an unauthenticated position

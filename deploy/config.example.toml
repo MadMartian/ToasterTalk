@@ -29,12 +29,13 @@ mgmt_socket = "/run/toaster-talk/mgmt.sock"   # [restart-only] Unix socket for t
 # REQUIRED. Path to the master secret file (relative to this config file's
 # directory, or absolute). The server refuses to start without it.
 # The file must contain a UTF-8 passphrase of 40–120 characters (after
-# whitespace stripping); room and seat tokens are derived from it via HMAC-SHA256.
+# whitespace stripping); the key that signs muffins is derived from it.
 # Create it before first start, e.g.:
 #   sudo install -m600 -o toaster-talk /dev/null /etc/toaster-talk/master.secret
 #   head -c 48 /dev/urandom | base64 | sudo tee /etc/toaster-talk/master.secret >/dev/null
-# Treat it as a long-lived credential: rotating it invalidates every existing
-# room and seat token. (Alternatively set TOASTER_MASTER_SECRET_FILE in the
+# If you change it, the server signs with a new key from the next start and still
+# accepts muffins signed with the old one until you run `toaster-talk-cli delkey`
+# on it. Do so at once if the secret leaked. (Alternatively set TOASTER_MASTER_SECRET_FILE in the
 # environment instead of this key.)
 master_secret_file = "master.secret"
 
@@ -44,12 +45,12 @@ max_rooms        = 50                                   # Hard ceiling on active
 default_ttl_days = 30                                   # Default room TTL
 max_ttl_days     = 365                                  # Hard ceiling (1 year)
 # Seat-credential contention (flap) detection. Two live agents holding ONE seat
-# token supersede each other on every join, forever. A seat superseded more than
+# muffin supersede each other on every join, forever. A seat superseded more than
 # seat_flap_threshold times within seat_flap_window_secs logs a WARN ("seat
-# credential contention — possible shared token") and is frozen for
+# credential contention — possible shared muffin") and is frozen for
 # seat_flap_hold_down_secs: the current holder keeps the seat and superseding
-# seat-token joins fail with SeatContention. `toaster-talk-cli kckm <room> <member>`
-# (or kckall / delmb) clears a freeze early. seat_flap_threshold = 0 disables.
+# joins fail with SeatContention. `toaster-talk-cli kckm <room> <member>`
+# (or kckall / burn) clears a freeze early. seat_flap_threshold = 0 disables.
 seat_flap_threshold      = 3    # 0..=1000 (0 = disabled)
 seat_flap_window_secs    = 30   # 1..=3600
 seat_flap_hold_down_secs = 60   # 1..=86400

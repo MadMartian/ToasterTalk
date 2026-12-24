@@ -59,24 +59,28 @@ skinparam note {
 rectangle "toaster-talk-server  (system service)" as Server {
   component "**MCP HTTP(S)**\n:16669\n\nPOST /mcp\nGET /sse  ·  POST /message" as HTTP  <<server>>
   database  "**RoomStore**\n(rooms.yaml)"                                    as Store
+  database  "**Keyring**\n(keyring.yaml)"                                    as Keys
   component "**TTL sweeper**"                                                as Sweep <<server>>
   component "**Mgmt**\nUnix socket"                                          as Mgmt  <<server>>
 
   HTTP --> Store : read / write
+  HTTP --> Keys  : verify muffins
   HTTP --> Sweep : schedule
+  Mgmt --> Store : manage rooms, burn
+  Mgmt --> Keys  : bake, rotate
 }
 
-component "**Agent A**\n(e.g. \"dev\")\n~/.toaster-talk/tokens/" as AgentA <<agent>>
-component "**Agent B**\n(e.g. \"qa\")\n~/.toaster-talk/tokens/" as AgentB <<agent>>
+component "**Agent A**\n(e.g. \"dev\")\n~/.toaster-talk/muffins/" as AgentA <<agent>>
+component "**Agent B**\n(e.g. \"qa\")\n~/.toaster-talk/muffins/" as AgentB <<agent>>
 component "**toaster-talk-cli**\n(operator)"                 as CLI    <<cli>>
 
 AgentA <--> HTTP : Streamable HTTP  ·  MCP 2025-03-26\nor  Classic SSE  ·  MCP 2024-11-05
 AgentB <--> HTTP : Streamable HTTP  ·  MCP 2025-03-26
-CLI    -->  Mgmt : addrm · lsrm · addmb · kckm · dump · …  (10 cmds)
+CLI    -->  Mgmt : addrm · lsrm · addmb · burn · dump · …
 
 note right of AgentA
   Kiro, Claude Code → Streamable HTTP  (POST /mcp)
   JetBrains Junie   → Classic SSE      (GET /sse + POST /message)
-  Seat tokens at  ~/.toaster-talk/tokens/user/<room>/<member>.tok
+  Seat muffins at  ~/.toaster-talk/muffins/user/<room>/<seat>.mfn
 end note
 @enduml

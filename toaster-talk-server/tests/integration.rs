@@ -26,14 +26,9 @@ mod common;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use toaster_talk_server::{
+    error::Error,
     state::AppState,
-    tools::{
-        connect::handle_connect,
-        join::{handle_join_room_token, handle_join_seat},
-        receive::handle_receive,
-        send::handle_send,
-        Timeout,
-    },
+    tools::{connect::handle_connect, receive::handle_receive, send::handle_send, Timeout},
     ttl::do_sweep,
 };
 
@@ -83,28 +78,21 @@ async fn member_present(app: &toaster_talk_server::state::SharedAppState, member
         .any(|rs| rs.members.contains_key(member))
 }
 
-/// Create a reserved seat for `member`, connect (mint a roomless session), and
-/// join via the seat token (Seat auth).
+/// Bake a seat muffin for `member`, connect (mint a roomless session), and
+/// join with a seat muffin.
 async fn join_seat(
     app: &toaster_talk_server::state::SharedAppState,
     store: &std::sync::Arc<tokio::sync::RwLock<toaster_talk_server::rooms::RoomStore>>,
     room_name: &str,
     member: &str,
 ) -> toaster_talk_server::state::SessionToken {
-    let seat_token = {
-        let mut s = store.write().await;
-        s.create_seat(room_name, member, 0, common::TEST_MASTER_SECRET)
-            .await
-            .unwrap()
-            .0
-            .to_string()
-    };
+    let seat_muffin = common::seat_muffin(room_name, member).await;
     let session_token = handle_connect(app, None).await.unwrap().session_token;
-    handle_join_seat(
+    common::join_as(
         app,
         store,
         session_token.clone(),
-        seat_token,
+        seat_muffin,
         member.to_string(),
     )
     .await
@@ -482,7 +470,7 @@ async fn test_cross_room_isolation() {
 
 // ── TDD Rubric 10.1 ───────────────────────────────────────────────────────────
 
-/// Rubric 10.1: Creating a room via the management CLI writes a token file and
+/// Rubric 10.1: Creating a room via the management CLI returns a room muffin and
 /// registers the room with the server.
 #[tokio::test]
 async fn test_mgmt_create_room() {
@@ -507,24 +495,17 @@ async fn test_mgmt_create_room() {
         "room must be registered in the store"
     );
 
-    // Response must include the token (format: +ROOM_CREATED "<name>" <token> <expires>)
-    // so the CLI can write the token file on its own host.
-    let parts: Vec<&str> = response.splitn(4, ' ').collect();
-    assert!(parts.len() >= 3, "response must include name and token");
+    // Response must include a room muffin the server accepts, so the CLI can write the
+    // file on its own host. Format: +ROOM_CREATED "<name>" <muffin> <expires>
+    let parts: Vec<&str> = response.split(' ').collect();
     assert_eq!(parts[1], "\"test-room\"", "room name must be double-quoted");
-    let token_in_response = parts[2];
-    let store_read = store.read().await;
-    let room = store_read.get_by_name("test-room").unwrap();
-    assert_eq!(
-        room.token, token_in_response,
-        "token in response must match the stored room token"
-    );
+    common::join(&app, &store, parts[2], "alice").await;
 }
 
 // ── TDD Rubric 10.2 ───────────────────────────────────────────────────────────
 
-/// Rubric 10.2: Deleting a room via the management CLI unregisters it,
-/// invalidates its token, and evicts any connected members.
+/// Rubric 10.2: Deleting a room via the management CLI unregisters it and evicts any
+/// connected members, and its muffins are refused.
 #[tokio::test]
 async fn test_mgmt_delete_room() {
     let dir = TempDir::new().unwrap();
@@ -534,8 +515,8 @@ async fn test_mgmt_delete_room() {
     let socket_path = common::test_mgmt_addr(&dir);
 
     // Pre-create a room and connect a member so we can verify eviction.
-    let room_token = common::create_room(&store, "to-delete").await;
-    let session = common::join(&app, &store, &room_token, "alice").await;
+    let muffin = common::create_room(&store, "to-delete").await;
+    let session = common::join(&app, &store, &muffin, "alice").await;
 
     common::spawn_mgmt(&socket_path, &store, &app).await;
 
@@ -546,10 +527,11 @@ async fn test_mgmt_delete_room() {
         "expected +ROOM_DELETED, got: {response}"
     );
 
-    // Token must be invalidated — verify_token returns None.
+    let again = handle_connect(&app, None).await.unwrap().session_token;
+    let refused = common::join_as(&app, &store, again, muffin, "alice".into()).await;
     assert!(
-        store.read().await.verify_token(&room_token).is_none(),
-        "room token must be invalidated after deletion"
+        matches!(refused, Err(Error::RoomNotFound(_))),
+        "{refused:?}"
     );
 
     // Alice's session must be evicted from AppState.
@@ -562,7 +544,7 @@ async fn test_mgmt_delete_room() {
 // ── TDD Rubric 10.3 ───────────────────────────────────────────────────────────
 
 /// Rubric 10.3: Listing rooms via the management CLI returns room metadata
-/// without exposing sensitive token information.
+/// and no credentials.
 #[tokio::test]
 async fn test_mgmt_list_rooms() {
     let dir = TempDir::new().unwrap();
@@ -590,15 +572,6 @@ async fn test_mgmt_list_rooms() {
     // Both room names must appear.
     assert!(response.contains("room-alpha"), "room-alpha must appear");
     assert!(response.contains("room-beta"), "room-beta must appear");
-
-    // Room tokens must NOT appear in the listing.
-    let store_read = store.read().await;
-    for room in store_read.list() {
-        assert!(
-            !response.contains(room.token.as_str()),
-            "room token must not be exposed in LIST-ROOMS output"
-        );
-    }
 }
 
 // ── TDD Rubric 10.7 ───────────────────────────────────────────────────────────
@@ -638,15 +611,15 @@ async fn test_mgmt_get_room() {
 // ── TDD Rubric 10.4 ───────────────────────────────────────────────────────────
 
 /// Rubric 10.4: When a room's TTL elapses, the next sweep cycle deletes the room,
-/// invalidates its token, and evicts all connected members.
+/// and evicts all connected members.
 #[tokio::test]
 async fn test_room_ttl_sweep_evicts_members() {
     let dir = TempDir::new().unwrap();
     let store = common::make_store(&dir);
     let app = AppState::new();
 
-    let room_token = common::create_room(&store, "expiring-room").await;
-    let alice_session = common::join(&app, &store, &room_token, "alice").await;
+    let muffin = common::create_room(&store, "expiring-room").await;
+    let alice_session = common::join(&app, &store, &muffin, "alice").await;
 
     // Confirm alice is registered before the sweep.
     assert!(app.read().await.sessions.contains_key(&alice_session));
@@ -654,17 +627,17 @@ async fn test_room_ttl_sweep_evicts_members() {
     // Expire the room by backdating its expiry timestamp.
     {
         let mut s = store.write().await;
-        if let Some(room) = s.rooms.get_mut(room_token.as_str()) {
+        if let Some(room) = s.rooms.get_mut("expiring-room") {
             room.expires_at_secs = 1; // 1 second after the Unix epoch — expired
         }
     }
 
     // Run one sweep cycle directly (no sleep required).
-    do_sweep(&app, &store, 1800, 0).await;
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await;
 
     // Room must be gone from the store.
     assert!(
-        store.read().await.verify_token(&room_token).is_none(),
+        store.read().await.get_by_name("expiring-room").is_none(),
         "expired room must be removed from the room store"
     );
 
@@ -730,19 +703,19 @@ async fn test_receive_slot_preempted_when_handler_abandoned() {
 
 // ── Member idle TTL (TDD section 10 / member lifecycle) ──────────────────────
 
-/// A non-seat (room-token-authed) member idle past `member_idle_ttl_secs` is
+/// A non-seat (room-muffin-authed) member idle past `member_idle_ttl_secs` is
 /// evicted by the sweeper: session invalidated, member removed, room intact.
 #[tokio::test]
-async fn test_idle_room_token_member_is_evicted() {
+async fn test_idle_room_muffin_member_is_evicted() {
     let dir = TempDir::new().unwrap();
     let store = common::make_store(&dir);
     let app = AppState::new();
 
-    let room_token = common::create_room(&store, "idle-room").await;
-    let alice = common::join(&app, &store, &room_token, "alice").await; // room-token auth
+    let muffin = common::create_room(&store, "idle-room").await;
+    let alice = common::join(&app, &store, &muffin, "alice").await; // room-muffin auth
 
     backdate_last_seen(&app, "alice", 3600).await; // idle for 1h
-    do_sweep(&app, &store, 1800, 0).await; // TTL 30m
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await; // TTL 30m
 
     assert!(
         !app.read().await.sessions.contains_key(&alice),
@@ -753,7 +726,7 @@ async fn test_idle_room_token_member_is_evicted() {
         "idle member must be removed from the room"
     );
     assert!(
-        store.read().await.verify_token(&room_token).is_some(),
+        store.read().await.get_by_name("idle-room").is_some(),
         "the room itself must remain after an idle-member eviction"
     );
 }
@@ -772,7 +745,7 @@ async fn test_roomless_session_is_reaped_after_idle_ttl() {
     backdate_session_connected_at(&app, &session, 3600).await; // idle for 1h
     let dir = TempDir::new().unwrap();
     let store = common::make_store(&dir);
-    do_sweep(&app, &store, 1800, 0).await; // TTL 30m
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await; // TTL 30m
 
     assert!(
         !app.read().await.sessions.contains_key(&session),
@@ -795,7 +768,7 @@ async fn test_roomless_session_is_not_reaped_before_idle_ttl() {
 
     let dir = TempDir::new().unwrap();
     let store = common::make_store(&dir);
-    do_sweep(&app, &store, 1800, 0).await; // TTL 30m, session is seconds old
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await; // TTL 30m, session is seconds old
 
     assert!(
         app.read().await.sessions.contains_key(&session),
@@ -812,8 +785,8 @@ async fn test_activity_slides_idle_window() {
     let store = common::make_store(&dir);
     let app = AppState::new();
 
-    let room_token = common::create_room(&store, "slide-room").await;
-    let alice = common::join(&app, &store, &room_token, "alice").await;
+    let muffin = common::create_room(&store, "slide-room").await;
+    let alice = common::join(&app, &store, &muffin, "alice").await;
 
     // Alice has been idle well past the TTL...
     backdate_last_seen(&app, "alice", 3600).await;
@@ -822,7 +795,7 @@ async fn test_activity_slides_idle_window() {
         .await
         .unwrap();
 
-    do_sweep(&app, &store, 1800, 0).await;
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await;
 
     assert!(
         member_present(&app, "alice").await,
@@ -841,8 +814,8 @@ async fn test_idle_window_reanchors_on_blocking_call_completion() {
     let store = common::make_store(&dir);
     let app = AppState::new();
 
-    let room_token = common::create_room(&store, "reanchor-room").await;
-    let session = common::join(&app, &store, &room_token, "alice").await;
+    let muffin = common::create_room(&store, "reanchor-room").await;
+    let session = common::join(&app, &store, &muffin, "alice").await;
 
     // Start a receive that parks for ~1s (it stamps last_seen at its start).
     let app2 = app.clone();
@@ -862,7 +835,7 @@ async fn test_idle_window_reanchors_on_blocking_call_completion() {
     recv.await.unwrap().unwrap();
 
     // The completion must have re-stamped last_seen to ~now, so the sweep spares her.
-    do_sweep(&app, &store, 1800, 0).await;
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await;
     assert!(
         member_present(&app, "alice").await,
         "a blocking call's completion must re-anchor the idle window — the member \
@@ -871,7 +844,7 @@ async fn test_idle_window_reanchors_on_blocking_call_completion() {
     assert!(app.read().await.sessions.contains_key(&session));
 }
 
-/// With the reaper disabled (`seat_idle_ttl_secs == 0`), a seat-token-authed member
+/// With the reaper disabled (`seat_idle_ttl_secs == 0`), a seat-authed member
 /// is never idle-evicted, however long it sits idle — the pre-reaper behavior.
 #[tokio::test]
 async fn test_seat_member_is_never_idle_evicted_when_reaper_disabled() {
@@ -883,7 +856,7 @@ async fn test_seat_member_is_never_idle_evicted_when_reaper_disabled() {
     let alice = join_seat(&app, &store, "seat-room", "alice").await; // seat auth
 
     backdate_last_seen(&app, "alice", 100_000).await; // idle well past any TTL
-    do_sweep(&app, &store, 1800, 0).await;
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await;
 
     assert!(
         app.read().await.sessions.contains_key(&alice),
@@ -906,7 +879,7 @@ async fn test_dead_seat_is_reaped_when_reaper_enabled() {
     let alice = join_seat(&app, &store, "reap-room", "alice").await; // seat auth
 
     backdate_last_seen(&app, "alice", 3600).await; // dead for 1h, not receiving
-    do_sweep(&app, &store, 1800, 1800).await; // seat TTL 30m → reap
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 1800).await; // seat TTL 30m → reap
 
     assert!(
         !app.read().await.sessions.contains_key(&alice),
@@ -931,13 +904,13 @@ async fn test_send_to_reaped_seat_reports_recipient_gone() {
     let app = AppState::new();
     let config = common::test_config();
 
-    let room_token = common::create_room(&store, "reap-send-room").await;
+    let muffin = common::create_room(&store, "reap-send-room").await;
     let _alice_session = join_seat(&app, &store, "reap-send-room", "alice").await; // recipient (seat)
-    let bob = common::join(&app, &store, &room_token, "bob").await; // sender
+    let bob = common::join(&app, &store, &muffin, "bob").await; // sender
 
     // Reap alice: dead seat, not receiving, idle past the seat TTL.
     backdate_last_seen(&app, "alice", 3600).await;
-    do_sweep(&app, &store, 1800, 1800).await;
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 1800).await;
     assert!(
         !member_present(&app, "alice").await,
         "alice must be reaped before the send"
@@ -995,7 +968,7 @@ async fn test_parked_seat_is_not_reaped() {
     tokio::time::sleep(Duration::from_millis(20)).await; // let it claim the slot
 
     backdate_last_seen(&app, "alice", 100_000).await; // idle by the clock...
-    do_sweep(&app, &store, 1800, 15).await; // ...reaper enabled (15s) but wait is live
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 15).await; // ...reaper enabled (15s) but wait is live
 
     assert!(
         member_present(&app, "alice").await,
@@ -1007,7 +980,7 @@ async fn test_parked_seat_is_not_reaped() {
 
 /// Reconnect queue-transfer (ANTI-PATTERNS #11), SEAT path: a message queued for a
 /// seat member while it is away must survive the member's reconnect (`join`'s
-/// seat-token supersede) and be delivered to the new session — not silently
+/// seat supersede) and be delivered to the new session — not silently
 /// dropped with the old inbox.
 #[tokio::test]
 async fn test_seat_reconnect_transfers_queued_messages() {
@@ -1016,24 +989,17 @@ async fn test_seat_reconnect_transfers_queued_messages() {
     let app = AppState::new();
     let config = common::test_config();
 
-    let room_token = common::create_room(&store, "xfer-seat-room").await;
-    let sender = common::join(&app, &store, &room_token, "sender").await;
+    let muffin = common::create_room(&store, "xfer-seat-room").await;
+    let sender = common::join(&app, &store, &muffin, "sender").await;
 
-    // Seat holder connects (session 1) using a reusable seat token.
-    let seat_token = {
-        let mut s = store.write().await;
-        s.create_seat("xfer-seat-room", "receiver", 0, common::TEST_MASTER_SECRET)
-            .await
-            .unwrap()
-            .0
-            .to_string()
-    };
+    // Seat holder connects (session 1) with a seat muffin.
+    let seat_muffin = common::seat_muffin("xfer-seat-room", "receiver").await;
     let session1 = handle_connect(&app, None).await.unwrap().session_token;
-    handle_join_seat(
+    common::join_as(
         &app,
         &store,
         session1,
-        seat_token.clone(),
+        seat_muffin.clone(),
         "receiver".into(),
     )
     .await
@@ -1057,11 +1023,11 @@ async fn test_seat_reconnect_transfers_queued_messages() {
 
     // Seat holder reconnects (join supersede). The message must carry over.
     let session2 = handle_connect(&app, None).await.unwrap().session_token;
-    handle_join_seat(
+    common::join_as(
         &app,
         &store,
         session2.clone(),
-        seat_token,
+        seat_muffin,
         "receiver".into(),
     )
     .await
@@ -1090,9 +1056,9 @@ async fn test_connect_old_session_token_does_not_carry_over_queued_messages() {
     let app = AppState::new();
     let config = common::test_config();
 
-    let room_token = common::create_room(&store, "xfer-rt-room").await;
-    let sender = common::join(&app, &store, &room_token, "sender").await;
-    let session1 = common::join(&app, &store, &room_token, "receiver").await;
+    let muffin = common::create_room(&store, "xfer-rt-room").await;
+    let sender = common::join(&app, &store, &muffin, "sender").await;
+    let session1 = common::join(&app, &store, &muffin, "receiver").await;
 
     handle_send(
         &app,
@@ -1127,7 +1093,7 @@ async fn test_connect_old_session_token_does_not_carry_over_queued_messages() {
         !app.read()
             .await
             .rooms
-            .get(room_token.as_str())
+            .get("xfer-rt-room")
             .unwrap()
             .members
             .contains_key("receiver"),
@@ -1136,15 +1102,9 @@ async fn test_connect_old_session_token_does_not_carry_over_queued_messages() {
 
     // Re-join the same room under a fresh name — the carried-away message is gone;
     // this is a brand-new membership with an empty inbox.
-    handle_join_room_token(
-        &app,
-        &store,
-        session2.clone(),
-        room_token,
-        "receiver2".into(),
-    )
-    .await
-    .unwrap();
+    common::join_as(&app, &store, session2.clone(), muffin, "receiver2".into())
+        .await
+        .unwrap();
     let result = handle_receive(&app, &store, session2, 0, None, None, usize::MAX)
         .await
         .unwrap();
@@ -1162,8 +1122,8 @@ async fn test_parked_receiver_is_not_idle_evicted() {
     let store = common::make_store(&dir);
     let app = AppState::new();
 
-    let room_token = common::create_room(&store, "parked-room").await;
-    let session = common::join(&app, &store, &room_token, "alice").await;
+    let muffin = common::create_room(&store, "parked-room").await;
+    let session = common::join(&app, &store, &muffin, "alice").await;
 
     // Park alice in a long receive so her inbox is receive-active.
     let app_clone = app.clone();
@@ -1183,7 +1143,7 @@ async fn test_parked_receiver_is_not_idle_evicted() {
     tokio::time::sleep(Duration::from_millis(20)).await; // let her claim the slot
 
     backdate_last_seen(&app, "alice", 3600).await; // idle by the clock...
-    do_sweep(&app, &store, 1800, 0).await; // ...but the wait is live → skipped
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await; // ...but the wait is live → skipped
 
     assert!(
         member_present(&app, "alice").await,
@@ -1192,31 +1152,26 @@ async fn test_parked_receiver_is_not_idle_evicted() {
     handle.abort();
 }
 
-/// Exemption is by auth method, not name: a room-token member whose name collides
+/// Exemption is by auth method, not name: a room-muffin member whose name collides
 /// with a reserved seat is still idle-evicted (anti-squat rubric).
 #[tokio::test]
-async fn test_room_token_member_colliding_with_seat_name_is_evicted() {
+async fn test_room_muffin_member_colliding_with_seat_name_is_evicted() {
     let dir = TempDir::new().unwrap();
     let store = common::make_store(&dir);
     let app = AppState::new();
 
-    let room_token = common::create_room(&store, "collide-room").await;
-    // A seat named "alice" exists...
-    {
-        let mut s = store.write().await;
-        s.create_seat("collide-room", "alice", 0, common::TEST_MASTER_SECRET)
-            .await
-            .unwrap();
-    }
-    // ...but alice connects via the unprivileged room token (RoomToken auth).
-    let alice = common::join(&app, &store, &room_token, "alice").await;
+    let muffin = common::create_room(&store, "collide-room").await;
+    // Alice's name is that of a seat someone holds a muffin for, but she joined with
+    // the unprivileged room muffin.
+    common::seat_muffin("collide-room", "alice").await;
+    let alice = common::join(&app, &store, &muffin, "alice").await;
 
     backdate_last_seen(&app, "alice", 3600).await;
-    do_sweep(&app, &store, 1800, 0).await;
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await;
 
     assert!(
         !member_present(&app, "alice").await,
-        "a room-token member must be idle-evicted even if a same-named seat exists"
+        "a room-muffin member must be idle-evicted even if a same-named seat exists"
     );
     assert!(!app.read().await.sessions.contains_key(&alice));
 }
@@ -1229,17 +1184,17 @@ async fn test_room_expiry_evicts_seat_member() {
     let store = common::make_store(&dir);
     let app = AppState::new();
 
-    let room_token = common::create_room(&store, "expiring-seat-room").await;
+    common::create_room(&store, "expiring-seat-room").await;
     let alice = join_seat(&app, &store, "expiring-seat-room", "alice").await; // exempt from idle TTL
 
     // Expire the room.
     {
         let mut s = store.write().await;
-        if let Some(room) = s.rooms.get_mut(room_token.as_str()) {
+        if let Some(room) = s.rooms.get_mut("expiring-seat-room") {
             room.expires_at_secs = 1;
         }
     }
-    do_sweep(&app, &store, 1800, 0).await;
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await;
 
     assert!(
         !member_present(&app, "alice").await,

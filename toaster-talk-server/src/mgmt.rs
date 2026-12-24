@@ -1,11 +1,15 @@
+mod muffins;
+
 use crate::{
-    config::{Config, MasterSecret},
+    config::Config,
     error::Error,
-    rooms::{RoomStore, RoomToken},
+    keyring::Keyring,
+    rooms::{RoomName, RoomStore},
     state::{DiagnosticSnapshot, MemberName, SharedAppState},
+    tools::yaml_quote,
 };
 use arc_swap::ArcSwap;
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Instant};
 use toaster_talk_common::parse_quoted_line;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -31,18 +35,17 @@ pub struct MgmtConfig {
     pub max_room_ttl_days: u64,
     pub default_room_ttl_days: u64,
     /// Operator-configured idle TTL for non-seat members. Used by `DUMP` to show
-    /// each room-token member's countdown to idle eviction.
+    /// each room-muffin member's countdown to idle eviction.
     pub member_idle_ttl_secs: u64,
     /// Dead-seat reaper threshold (0 = disabled). Used by `DUMP` to show a seat's
     /// countdown to reaping, or `exempt` when disabled.
     pub seat_idle_ttl_secs: u64,
-    pub master_secret: MasterSecret,
 }
 
 impl MgmtConfig {
     /// Snapshot the mgmt-relevant knobs from the live config. Taken fresh per
     /// connection so a `SIGHUP` reload retunes room limits and TTLs for subsequent
-    /// management commands. `master_secret` is restart-only, so it never changes.
+    /// management commands.
     pub fn from_config(config: &Config) -> Self {
         Self {
             max_rooms: config.max_rooms,
@@ -50,7 +53,6 @@ impl MgmtConfig {
             default_room_ttl_days: config.default_room_ttl_days,
             member_idle_ttl_secs: config.member_idle_ttl_secs,
             seat_idle_ttl_secs: config.seat_idle_ttl_secs,
-            master_secret: config.master_secret.clone(),
         }
     }
 }
@@ -65,6 +67,7 @@ pub async fn run_mgmt_listener(
     socket_path: PathBuf,
     store: Arc<RwLock<RoomStore>>,
     app: SharedAppState,
+    keyring: Arc<Keyring>,
     config: Arc<ArcSwap<Config>>,
     reload_tx: ReloadSender,
 ) -> Result<(), String> {
@@ -131,6 +134,7 @@ pub async fn run_mgmt_listener(
                     stream,
                     store.clone(),
                     app.clone(),
+                    keyring.clone(),
                     conn_config,
                     reload_tx.clone(),
                 ));
@@ -155,6 +159,7 @@ pub async fn run_mgmt_listener(
     pipe_path: PathBuf,
     store: Arc<RwLock<RoomStore>>,
     app: SharedAppState,
+    keyring: Arc<Keyring>,
     config: Arc<ArcSwap<Config>>,
     reload_tx: ReloadSender,
 ) -> Result<(), String> {
@@ -190,6 +195,7 @@ pub async fn run_mgmt_listener(
                     connected,
                     store.clone(),
                     app.clone(),
+                    keyring.clone(),
                     conn_config,
                     reload_tx.clone(),
                 ));
@@ -265,6 +271,7 @@ async fn handle_connection<S>(
     stream: S,
     store: Arc<RwLock<RoomStore>>,
     app: SharedAppState,
+    keyring: Arc<Keyring>,
     config: MgmtConfig,
     reload_tx: ReloadSender,
 ) where
@@ -292,9 +299,9 @@ async fn handle_connection<S>(
         return;
     }
 
-    debug!(request = %line, "mgmt request received");
+    debug!(request = %muffins::redact(&line), "mgmt request received");
 
-    let response = dispatch(&line, &store, &app, &config, &reload_tx).await;
+    let response = dispatch(&line, &store, &app, &keyring, &config, &reload_tx).await;
 
     let response_line = format!("{response}\r\n");
     if let Err(e) = writer.write_all(response_line.as_bytes()).await {
@@ -306,6 +313,7 @@ async fn dispatch(
     line: &str,
     store: &Arc<RwLock<RoomStore>>,
     app: &SharedAppState,
+    keyring: &Arc<Keyring>,
     config: &MgmtConfig,
     reload_tx: &ReloadSender,
 ) -> String {
@@ -315,18 +323,24 @@ async fn dispatch(
     }
 
     match parts[0].to_ascii_uppercase().as_str() {
-        "ADDRM" => cmd_addrm(&parts[1..], store, app, config, false).await,
-        "ADDRM_FORCE" => cmd_addrm(&parts[1..], store, app, config, true).await,
+        "ADDRM" => cmd_addrm(&parts[1..], store, app, keyring, config, false).await,
+        "ADDRM_FORCE" => cmd_addrm(&parts[1..], store, app, keyring, config, true).await,
         "REFRM" => cmd_refrm(&parts[1..], store, config.default_room_ttl_days).await,
         "DELRM" => cmd_delrm(&parts[1..], store, app).await,
         "LSRM" => cmd_lsrm(store, app).await,
         "GTRM" => cmd_gtrm(&parts[1..], store, app).await,
         "KCKM" => cmd_kckm(&parts[1..], store, app).await,
+        "KCKM_BURN" => muffins::cmd_kckm_burn(&parts[1..], store, app).await,
+        "BURN" => muffins::cmd_burn(&parts[1..], store, app, keyring).await,
+        "UNBURN" => muffins::cmd_unburn(&parts[1..], store).await,
+        "LSBURNT" => muffins::cmd_lsburnt(&parts[1..], store).await,
         "KCKALL" => cmd_kckall(&parts[1..], store, app).await,
-        "ADDMB" => cmd_addmb(&parts[1..], store, config.master_secret.as_bytes()).await,
-        "REFMB" => cmd_refmb(&parts[1..], store).await,
-        "DELMB" => cmd_delmb(&parts[1..], store, app).await,
-        "LSMB" => cmd_lsmb(&parts[1..], store).await,
+        "BAKE" => muffins::cmd_bake(&parts[1..], store, keyring, config).await,
+        "ADDMB" => muffins::cmd_addmb(&parts[1..], store, keyring, config).await,
+        "INSPECT" => muffins::cmd_inspect(&parts[1..], store, keyring).await,
+        "LSKEY" => muffins::cmd_lskey(keyring),
+        "ADDKEY" => muffins::cmd_addkey(store, keyring).await,
+        "DELKEY" => muffins::cmd_delkey(&parts[1..], store, app, keyring).await,
         "RELOAD" => cmd_reload(reload_tx).await,
         "DUMP" => {
             cmd_dump(
@@ -343,15 +357,17 @@ async fn dispatch(
 
 // ── ADDRM / ADDRM_FORCE ───────────────────────────────────────────────────────
 
-/// `ADDRM` refuses a name that already exists (`-ROOM_EXISTS "<name>" ...`);
-/// `ADDRM_FORCE` (same arguments) replaces it instead — dropping its seats,
-/// resetting its timestamps, and evicting its live members. Overwrite is a
+/// Creates each room and bakes a room muffin for it. `ADDRM` refuses a name that
+/// already exists (`-ROOM_EXISTS "<name>" ...`); `ADDRM_FORCE` (same arguments)
+/// replaces it instead — resetting its timestamps and evicting its live members.
+/// Muffins already baked for the room keep working. Overwrite is a
 /// separate verb, not an in-band flag, because any keyword is also a legal
 /// room name.
 async fn cmd_addrm(
     args: &[String],
     store: &Arc<RwLock<RoomStore>>,
     app: &SharedAppState,
+    keyring: &Keyring,
     config: &MgmtConfig,
     force: bool,
 ) -> String {
@@ -379,7 +395,7 @@ async fn cmd_addrm(
 
     let mut results = Vec::new();
     for name in unique_names(names) {
-        let result = add_one_room(name, ttl_days, store, app, config, force).await;
+        let result = add_one_room(name, ttl_days, store, app, keyring, config, force).await;
         results.push((name.clone(), result));
     }
     render_batch(results)
@@ -394,62 +410,55 @@ async fn add_one_room(
     ttl_days: u64,
     store: &Arc<RwLock<RoomStore>>,
     app: &SharedAppState,
+    keyring: &Keyring,
     config: &MgmtConfig,
     force: bool,
 ) -> Result<String, String> {
-    let result = {
+    let created = {
         let mut store_write = store.write().await;
         if force {
             store_write
-                .create_or_replace(
-                    name.to_string(),
-                    ttl_days,
-                    config.max_rooms,
-                    config.master_secret.as_bytes(),
-                )
+                .create_or_replace(name.to_string(), ttl_days, config.max_rooms)
                 .await
         } else {
             store_write
-                .create(
-                    name.to_string(),
-                    ttl_days,
-                    config.max_rooms,
-                    config.master_secret.as_bytes(),
-                )
+                .create(name.to_string(), ttl_days, config.max_rooms)
                 .await
                 .map(|room| (room, false))
         }
     };
 
-    match result {
+    match created {
         Ok((room, replaced)) => {
-            // Send the token back so the CLI can write the token file on its host.
-            // Name is double-quoted so space-containing names parse correctly (F-006).
-            let mut line = format!(
-                "+ROOM_CREATED \"{}\" {} {}",
-                room.name, room.token, room.expires_at_secs
-            );
+            let mut suffix = String::new();
             if replaced {
-                // The replaced room's seats are gone, so its live members —
-                // seat-authed ones especially — must not linger on credentials
-                // that no longer exist. Same eviction path as DELRM.
                 let evicted = {
                     let mut app_write = app.write().await;
-                    app_write
-                        .evict_room(&room.token, &room.name, "room overwritten")
-                        .await
+                    app_write.evict_room(&room.name, "room overwritten").await
                 };
                 warn!(room = %name, members_evicted = evicted, "room overwritten via CLI (ADDRM_FORCE)");
-                line.push_str(&format!(" replaced evicted:{evicted}"));
+                suffix = format!(" replaced evicted:{evicted}");
             } else {
                 info!(room = %name, force, "room created via CLI");
             }
-            Ok(line)
+            // Send the muffin back so the CLI can write the muffin file on its host.
+            let muffin = muffins::bake(store, keyring, &room.name, None, &Default::default())
+                .await
+                .map_err(|e| {
+                    warn!(room = %name, error = %e, "room created, but its muffin could not be baked");
+                    format!("the room was created, but its muffin could not be baked: {e}")
+                })?;
+            Ok(format!(
+                "+ROOM_CREATED \"{}\" {} {}{suffix}",
+                room.name,
+                muffin.to_text(),
+                room.expires_at_secs
+            ))
         }
         Err(Error::RoomExists(_)) => {
             warn!(room = %name, "ADDRM refused: room already exists (ADDRM_FORCE overwrites)");
             Err(format!(
-                "ROOM_EXISTS \"{name}\" room already exists; ADDRM_FORCE overwrites it, dropping all its seats"
+                "ROOM_EXISTS \"{name}\" room already exists; ADDRM_FORCE overwrites it, evicting its members"
             ))
         }
         Err(e) => {
@@ -461,7 +470,7 @@ async fn add_one_room(
 
 // ── REFRM ─────────────────────────────────────────────────────────────────────
 
-/// Extend rooms, and every seat in them, to the default expiry of a new room.
+/// Extend rooms to the default expiry of a new room.
 async fn cmd_refrm(
     args: &[String],
     store: &Arc<RwLock<RoomStore>>,
@@ -478,8 +487,8 @@ async fn cmd_refrm(
             store_write.refresh_room(name, default_ttl_days).await
         };
         let result = match refreshed {
-            Ok((r, seats)) => Ok(format!(
-                "+ROOM_REFRESHED \"{name}\" expires:{} was:{} seats:{seats}",
+            Ok(r) => Ok(format!(
+                "+ROOM_REFRESHED \"{name}\" expires:{} was:{}",
                 r.expires_at_secs, r.old_expires_at_secs
             )),
             Err(e) => {
@@ -517,10 +526,6 @@ async fn del_one_room(
     store: &Arc<RwLock<RoomStore>>,
     app: &SharedAppState,
 ) -> Result<String, String> {
-    // Find token before locking store for delete (to evict from AppState).
-    // `.ok()` because a missing room is reported by store.delete() below, not here.
-    let token = resolve_room_token(store, name).await.ok();
-
     let result = {
         let mut store_write = store.write().await;
         store_write.delete(name).await
@@ -532,12 +537,11 @@ async fn del_one_room(
             Err(e.to_string())
         }
         Ok(room) => {
-            let members_evicted = if let Some(tok) = token {
-                let mut app_write = app.write().await;
-                app_write.evict_room(&tok, &room.name, "room deleted").await
-            } else {
-                0
-            };
+            let members_evicted = app
+                .write()
+                .await
+                .evict_room(&room.name, "room deleted")
+                .await;
 
             info!(room = %name, members_evicted, "room deleted via CLI");
             Ok(format!(
@@ -559,13 +563,13 @@ async fn cmd_lsrm(store: &Arc<RwLock<RoomStore>>, app: &SharedAppState) -> Strin
         return "*0".to_string();
     }
 
-    // Count line + one data line per room (no room tokens in output)
+    // Count line + one data line per room
     let lines: Vec<String> = rooms
         .iter()
         .map(|r| {
             let members = app_read
                 .rooms
-                .get(&r.token)
+                .get(&r.name)
                 .map(|rs| rs.members.len())
                 .unwrap_or(0);
             format!(
@@ -602,7 +606,7 @@ async fn cmd_gtrm(args: &[String], store: &Arc<RwLock<RoomStore>>, app: &SharedA
 
     let mut members: Vec<MemberName> = app_read
         .rooms
-        .get(&room.token)
+        .get(&room.name)
         .map(|rs| rs.members.keys().cloned().collect())
         .unwrap_or_default();
     members.sort();
@@ -631,10 +635,9 @@ async fn cmd_kckm(args: &[String], store: &Arc<RwLock<RoomStore>>, app: &SharedA
     let room_name = &args[0];
     let member_names = &args[1..];
 
-    let token = match resolve_room_token(store, room_name).await {
-        Ok(t) => t,
-        Err(e) => return e,
-    };
+    if let Err(e) = store.read().await.require(room_name) {
+        return err_response(&e.to_string());
+    }
 
     let mut app_write = app.write().await;
     let mut kicked: Vec<String> = Vec::new();
@@ -646,7 +649,7 @@ async fn cmd_kckm(args: &[String], store: &Arc<RwLock<RoomStore>>, app: &SharedA
             continue;
         }
         // `kckm` is the operator's clear for a seat frozen by credential
-        // contention: drop its flap history so the next seat-token join is
+        // contention: drop its flap history so the next seat join is
         // accepted normally (stop the duplicate agent first, or the two will
         // resume fighting and re-trip the detector).
         // A name that fails member-name validation can never have joined (every
@@ -656,12 +659,12 @@ async fn cmd_kckm(args: &[String], store: &Arc<RwLock<RoomStore>>, app: &SharedA
             not_found.push(member_name.clone());
             continue;
         };
-        if app_write.clear_seat_flap(&token, &name, Instant::now()) {
+        if app_write.clear_seat_flap(room_name, &name, Instant::now()) {
             info!(room = %room_name, member = %member_name,
                 "seat contention freeze cleared by operator (KCKM)");
         }
         if app_write
-            .evict_member(&token, room_name, &name, "kicked by operator")
+            .evict_member(room_name, &name, "kicked by operator")
             .await
         {
             kicked.push(member_name.clone());
@@ -711,205 +714,20 @@ async fn kick_all_in_room(
     store: &Arc<RwLock<RoomStore>>,
     app: &SharedAppState,
 ) -> Result<String, String> {
-    let token = resolve_room_token(store, room_name)
+    store
+        .read()
         .await
-        .map_err(|e| e.trim_start_matches('-').to_string())?;
+        .require(room_name)
+        .map_err(|e| e.to_string())?;
 
     let mut app_write = app.write().await;
     // Clears every seat-contention freeze in the room, as KCKM does per member.
-    app_write.clear_room_seat_flaps(&token);
+    app_write.clear_room_seat_flaps(room_name);
     let count = app_write
-        .evict_all_members(&token, room_name, "all members kicked by operator")
+        .evict_all_members(room_name, "all members kicked by operator")
         .await;
     info!(room = %room_name, members_kicked = count, "all members kicked via CLI");
     Ok(format!("+KICKED_ALL \"{}\" evicted:{}", room_name, count))
-}
-
-// ── ADDMB ─────────────────────────────────────────────────────────────────────
-
-async fn cmd_addmb(
-    args: &[String],
-    store: &Arc<RwLock<RoomStore>>,
-    master_secret: &[u8],
-) -> String {
-    if args.len() < 2 {
-        return err_response("ADDMB requires a room name and at least one member name");
-    }
-    let room_name = &args[0];
-    let (members, ttl) = match split_trailing_ttl(&args[1..]) {
-        Ok(v) => v,
-        Err(e) => return err_response(&e),
-    };
-    if members.is_empty() {
-        return err_response("ADDMB requires a room name and at least one member name");
-    }
-    let ttl_days = ttl.unwrap_or(0); // 0 = inherit the room's remaining lifetime
-
-    let mut results = Vec::new();
-    for member_name in unique_names(members) {
-        let result = add_one_seat(room_name, member_name, ttl_days, store, master_secret).await;
-        results.push((member_name.clone(), result));
-    }
-    render_batch(results)
-}
-
-/// Create one seat. `Ok` is the `+SEAT_CREATED ...` line, `Err` the bare message.
-async fn add_one_seat(
-    room_name: &str,
-    member_name: &str,
-    ttl_days: u64,
-    store: &Arc<RwLock<RoomStore>>,
-    master_secret: &[u8],
-) -> Result<String, String> {
-    let result = {
-        let mut store_write = store.write().await;
-        store_write
-            .create_seat(room_name, member_name, ttl_days, master_secret)
-            .await
-    };
-
-    match result {
-        Ok((seat_token, expires_at_secs)) => {
-            info!(room = %room_name, member = %member_name, "seat token created via CLI");
-            Ok(format!(
-                "+SEAT_CREATED \"{}\" \"{}\" {} {}",
-                room_name, member_name, seat_token, expires_at_secs
-            ))
-        }
-        Err(e) => {
-            warn!(room = %room_name, member = %member_name, error = %e, "ADDMB failed");
-            Err(e.to_string())
-        }
-    }
-}
-
-// ── REFMB ─────────────────────────────────────────────────────────────────────
-
-/// Extend individual seats to their room's expiry, the default for a new seat.
-async fn cmd_refmb(args: &[String], store: &Arc<RwLock<RoomStore>>) -> String {
-    if args.len() < 2 {
-        return err_response("REFMB requires a room name and at least one member name");
-    }
-    let room_name = &args[0];
-
-    // An unknown room fails the whole command once rather than once per member.
-    if let Err(e) = resolve_room_token(store, room_name).await {
-        return e;
-    }
-
-    let mut results = Vec::new();
-    for member_name in unique_names(&args[1..]) {
-        let refreshed = {
-            let mut store_write = store.write().await;
-            store_write.refresh_seat(room_name, member_name).await
-        };
-        let result = match refreshed {
-            Ok(r) => Ok(format!(
-                "+SEAT_REFRESHED \"{room_name}\" \"{member_name}\" expires:{} was:{}",
-                r.expires_at_secs, r.old_expires_at_secs
-            )),
-            Err(e) => {
-                warn!(room = %room_name, member = %member_name, error = %e, "REFMB failed");
-                Err(e.to_string())
-            }
-        };
-        results.push((member_name.clone(), result));
-    }
-    render_batch(results)
-}
-
-// ── DELMB ─────────────────────────────────────────────────────────────────────
-
-async fn cmd_delmb(
-    args: &[String],
-    store: &Arc<RwLock<RoomStore>>,
-    app: &SharedAppState,
-) -> String {
-    if args.len() < 2 {
-        return err_response("DELMB requires a room name and at least one member name");
-    }
-    let room_name = &args[0];
-
-    // The room is shared by every member in the batch: an unknown room fails the
-    // whole command up front rather than once per member.
-    let room_token = match resolve_room_token(store, room_name).await {
-        Ok(t) => t,
-        Err(e) => return e,
-    };
-
-    let mut results = Vec::new();
-    for member_name in unique_names(&args[1..]) {
-        let result = del_one_seat(room_name, member_name, &room_token, store, app).await;
-        results.push((member_name.clone(), result));
-    }
-    render_batch(results)
-}
-
-/// Delete one seat and evict its live session. `Ok` is the `+SEAT_DELETED ...` line.
-async fn del_one_seat(
-    room_name: &str,
-    member_name: &str,
-    room_token: &RoomToken,
-    store: &Arc<RwLock<RoomStore>>,
-    app: &SharedAppState,
-) -> Result<String, String> {
-    let result = {
-        let mut store_write = store.write().await;
-        store_write.delete_seat(room_name, member_name).await
-    };
-
-    match result {
-        Err(e) => {
-            warn!(room = %room_name, member = %member_name, error = %e, "DELMB failed");
-            Err(e.to_string())
-        }
-        Ok(()) => {
-            // The seat is gone: its contention history (and any freeze) goes too.
-            // A persisted seat name always passed validation when ADDMB wrote it;
-            // were it somehow invalid, no live member could hold it, so there is
-            // nothing to clear or evict.
-            if let Ok(name) = MemberName::new(member_name) {
-                let mut app_write = app.write().await;
-                app_write.clear_seat_flap(room_token, &name, Instant::now());
-                app_write
-                    .evict_member_superseded(room_token, room_name, &name)
-                    .await;
-            }
-            info!(room = %room_name, member = %member_name, "seat token deleted via CLI");
-            Ok(format!(
-                "+SEAT_DELETED \"{}\" \"{}\"",
-                room_name, member_name
-            ))
-        }
-    }
-}
-
-// ── LSMB ──────────────────────────────────────────────────────────────────────
-
-async fn cmd_lsmb(args: &[String], store: &Arc<RwLock<RoomStore>>) -> String {
-    if args.is_empty() {
-        return err_response("LSMB requires a room name");
-    }
-    let room_name = &args[0];
-
-    let store_read = store.read().await;
-    let seats = match store_read.list_seats(room_name) {
-        Some(s) => s,
-        None => return err_response(&format!("room not found: {room_name}")),
-    };
-
-    if seats.is_empty() {
-        return "*0".to_string();
-    }
-
-    let mut out = format!("*{}\r\n", seats.len());
-    for seat in seats {
-        out.push_str(&format!(
-            "\"{}\" created:{} expires:{}\r\n",
-            seat.member_name, seat.created_at_secs, seat.expires_at_secs
-        ));
-    }
-    out.trim_end_matches("\r\n").to_string()
 }
 
 // ── RELOAD ────────────────────────────────────────────────────────────────────
@@ -935,8 +753,7 @@ async fn cmd_reload(reload_tx: &ReloadSender) -> String {
 
 /// Take a read-only diagnostic snapshot of live in-memory state and return it as
 /// a YAML body (TDD section 13). Read-only: holds only read guards, mutates
-/// nothing. Room names are resolved from the store so room tokens never appear in
-/// the output. Response shape: `+DUMP` header line followed by the YAML body.
+/// nothing. Response shape: `+DUMP` header line followed by the YAML body.
 async fn cmd_dump(
     store: &Arc<RwLock<RoomStore>>,
     app: &SharedAppState,
@@ -945,20 +762,12 @@ async fn cmd_dump(
 ) -> String {
     let now = Instant::now();
 
-    // Map room tokens → names so the dump can label rooms without emitting tokens.
-    let room_names: HashMap<RoomToken, String> = {
-        let store_read = store.read().await;
-        store_read
-            .list()
-            .iter()
-            .map(|r| (r.token.clone(), r.name.clone()))
-            .collect()
-    };
+    let live_rooms: HashSet<RoomName> = store.read().await.rooms.keys().cloned().collect();
 
     let snapshot = {
         let app_read = app.read().await;
         app_read
-            .diagnostic_snapshot(now, &room_names, member_idle_ttl_secs, seat_idle_ttl_secs)
+            .diagnostic_snapshot(now, &live_rooms, member_idle_ttl_secs, seat_idle_ttl_secs)
             .await
     };
 
@@ -971,13 +780,6 @@ async fn cmd_dump(
         out.push_str("\r\n");
     }
     out.trim_end_matches("\r\n").to_string()
-}
-
-/// Quote and escape a string as a YAML double-quoted scalar. Room and member
-/// names may contain YAML-significant characters, so every string value is quoted.
-fn yaml_quote(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
 }
 
 /// Render a `DiagnosticSnapshot` as well-formed YAML (TDD 13.8). Hand-rendered to
@@ -1021,7 +823,7 @@ fn render_dump_yaml(snap: &DiagnosticSnapshot) -> String {
                         "        auth_method: {}\n",
                         yaml_quote(m.auth_method)
                     ));
-                    // Seat-authed members are exempt; room-token members show a
+                    // Seat-authed members are exempt; room-muffin members show a
                     // countdown to idle eviction.
                     match m.idle_countdown_secs {
                         Some(secs) => {
@@ -1138,7 +940,7 @@ fn err_response(msg: &str) -> String {
 /// Split a batch command's arguments into its item names and an optional
 /// trailing `TTL <days>` pair that applies to every name. The pair is only
 /// recognised after at least one name, so a lone item literally called `ttl`
-/// is still a name. Shared by ADDRM and ADDMB.
+/// is still a name.
 fn split_trailing_ttl(args: &[String]) -> Result<(&[String], Option<u64>), String> {
     let n = args.len();
     if n >= 3 && args[n - 2].eq_ignore_ascii_case("TTL") {
@@ -1180,18 +982,4 @@ fn render_batch(results: Vec<(String, Result<String, String>)>) -> String {
         })
         .collect::<Vec<_>>()
         .join("\r\n")
-}
-
-/// Resolve a room name to its token, or an `err_response` string if not found.
-/// Deduplicates the resolve-room-by-name block shared by KCKM/KCKALL/REFMB/DELMB/DELRM (M-R4-C05).
-async fn resolve_room_token(
-    store: &Arc<RwLock<RoomStore>>,
-    room_name: &str,
-) -> Result<RoomToken, String> {
-    store
-        .read()
-        .await
-        .get_by_name(room_name)
-        .map(|r| r.token.clone())
-        .ok_or_else(|| err_response(&format!("room not found: {room_name}")))
 }

@@ -109,7 +109,7 @@ pub struct Config {
     /// Idle threshold: if a member has not been seen for this many seconds,
     /// their last_seen is included in relevant tool responses.
     pub idle_threshold_secs: u64,
-    /// Idle TTL for non-seat (room-token-authed) members: a member not seen for
+    /// Idle TTL for non-seat (room-muffin) members: a member not seen for
     /// this many seconds is evicted by the sweeper. Operator-only, mandatory, and
     /// bounded to `1800..=86400`; seat-authed members are exempt. No default.
     pub member_idle_ttl_secs: u64,
@@ -127,7 +127,7 @@ pub struct Config {
     /// it. See ANTI-PATTERNS.md #10.
     pub seat_idle_ttl_secs: u64,
     /// Seat-contention flap detection: a seat superseded more than this many times
-    /// within `seat_flap_window_secs` is frozen (further superseding seat-token
+    /// within `seat_flap_window_secs` is frozen (further superseding seat-muffin
     /// joins rejected with `SeatContention`) for `seat_flap_hold_down_secs`. `0`
     /// disables detection. Bounded to `0..=1000`.
     pub seat_flap_threshold: u32,
@@ -663,9 +663,8 @@ impl Config {
     ///
     /// Immutable-at-runtime fields — `bind`, `port`, whether TLS is on,
     /// `mgmt_socket`, `store_path`, and `master_secret` — are either bound to a live OS resource (the TCP
-    /// listener, the Unix mgmt socket, the open room store) or underpin every token
-    /// already issued (`master_secret` is the HMAC key; rotating it would invalidate
-    /// every live session and seat token). They cannot be honoured in-process, so a
+    /// listener, the Unix mgmt socket, the open room store) or underpin the signing
+    /// key (`master_secret`, from which the keyring derives it at startup). They cannot be honoured in-process, so a
     /// changed value is logged at WARN and the `startup` value is retained.
     pub fn reload(startup: &Config, args: &CliArgs) -> Result<Config, Error> {
         let mut cfg = Config::load(args)?;
@@ -704,8 +703,8 @@ impl Config {
         }
         if cfg.master_secret.as_bytes() != startup.master_secret.as_bytes() {
             warn!(
-                "config reload: `master_secret` change ignored — requires a full restart \
-                   (rotating it in-process would invalidate every live session and seat token)"
+                "config reload: `master_secret` change ignored — requires a full restart, \
+                 which adds a new signing key"
             );
             cfg.master_secret = startup.master_secret.clone();
         }

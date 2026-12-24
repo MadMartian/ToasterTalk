@@ -259,45 +259,31 @@ impl Mcp {
     }
 
     /// Connect and join `room` as `member`, returning the session token.
-    async fn enter(&mut self, room_token: &str, member: &str) -> String {
+    async fn enter(&mut self, muffin: &str, member: &str) -> String {
         let session = self.call("connect", json!({})).await["session_token"]
             .as_str()
             .unwrap()
             .to_string();
         self.call(
             "join",
-            json!({"session_token":session,"room_token":room_token,"member_name":member}),
+            json!({"session_token":session,"muffin":muffin,"member_name":member}),
         )
         .await;
         session
     }
 }
 
-/// Create `room` over the management socket and return its token.
+/// Create `room` over the management socket and return the muffin baked for it.
 async fn create_room(dir: &Path, room: &str) -> String {
     let response = common::mgmt_request(&dir.join("mgmt.sock"), &format!("ADDRM \"{room}\"")).await;
     assert!(response.starts_with("+ROOM_CREATED"), "{response}");
-    let store = std::fs::read_to_string(dir.join("rooms.yaml")).unwrap();
-    let store: serde_yml::Value = serde_yml::from_str(&store).unwrap();
-    find_token(&store).unwrap_or_else(|| panic!("no token in store: {store:?}"))
-}
-
-fn find_token(value: &serde_yml::Value) -> Option<String> {
-    match value {
-        serde_yml::Value::Mapping(map) => map
-            .get("token")
-            .and_then(|t| t.as_str())
-            .map(str::to_string)
-            .or_else(|| map.iter().find_map(|(_, v)| find_token(v))),
-        serde_yml::Value::Sequence(items) => items.iter().find_map(find_token),
-        _ => None,
-    }
+    response.split(' ').nth(2).unwrap().to_string()
 }
 
 /// `alice` sends to `bob` while `bob` is already blocked in `receive`.
-async fn round_trip(mut alice: Mcp, mut bob: Mcp, room_token: &str) {
-    let a = alice.enter(room_token, "alice").await;
-    let b = bob.enter(room_token, "bob").await;
+async fn round_trip(mut alice: Mcp, mut bob: Mcp, muffin: &str) {
+    let a = alice.enter(muffin, "alice").await;
+    let b = bob.enter(muffin, "bob").await;
 
     let waiting = tokio::spawn(async move {
         bob.call("receive", json!({"session_token":b,"timeout_secs":15}))

@@ -10,3 +10,9 @@ description = "Shared types and helpers for the ToasterTalk MCP server and CLI"
 [lib]
 name = "toaster_talk_common"
 path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "1"

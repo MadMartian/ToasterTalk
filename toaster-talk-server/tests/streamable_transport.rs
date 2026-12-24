@@ -32,17 +32,19 @@ const RECEIVE_CALL: &str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","par
 
 /// Build a streamable-HTTP service wrapping a real ToasterServer in the server's
 /// actual (stateful) configuration.
-fn stateful_service(
+async fn stateful_service(
     dir: &tempfile::TempDir,
 ) -> StreamableHttpService<ToasterServer, LocalSessionManager> {
     let store = common::make_store(dir);
     let app = toaster_talk_server::state::AppState::new();
     let config = Arc::new(common::test_config());
+    let keyring = common::keyring().await;
     StreamableHttpService::new(
         move || {
             Ok(ToasterServer::new(
                 app.clone(),
                 store.clone(),
+                keyring.clone(),
                 config.clone(),
             ))
         },
@@ -70,7 +72,7 @@ fn tool_call_with_unknown_session() -> Request<Body> {
 #[tokio::test]
 async fn test_unknown_session_is_mapped_from_401_to_404() {
     let dir = tempfile::TempDir::new().unwrap();
-    let svc = stateful_service(&dir);
+    let svc = stateful_service(&dir).await;
 
     // Raw transport behaviour: unknown session → 401 (the cause of the hang).
     let raw = svc.handle(tool_call_with_unknown_session()).await;

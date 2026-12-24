@@ -1,12 +1,11 @@
 use crate::{
     error::Error,
     host_cap,
-    rooms::{RoomStore, RoomToken},
+    rooms::{RoomName, RoomStore},
     state::{Inbox, QueuedMessage, SessionToken, SharedAppState},
     tools::{session_id, InboxMessage, Timeout},
 };
 use std::{
-    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -93,7 +92,7 @@ pub(crate) async fn park_on_inbox(
     deadline: Instant,
     member_name: &str,
     max_batch: usize,
-    filter: impl Fn(&RoomToken) -> bool + Send + Sync + 'static,
+    filter: impl Fn(&RoomName) -> bool + Send + Sync + 'static,
 ) -> Result<ParkOutcome, Error> {
     if inbox.is_receive_active() {
         warn!(member = %member_name, "inbox wait slot active — preempting prior (possibly orphaned) waiter");
@@ -173,17 +172,10 @@ pub async fn handle_receive(
     room: Option<String>,
     max_batch: usize,
 ) -> Result<ReceiveResult, Error> {
-    // Resolve the optional room filter to a token up front (needs the store, so
-    // done before taking the AppState lock — consistent with connect/join/send).
-    let filter_room_token: Option<RoomToken> = match &room {
-        Some(room_name) => {
-            let store_read = store.read().await;
-            let token = store_read
-                .get_by_name(room_name)
-                .map(|r| r.token.clone())
-                .ok_or_else(|| Error::RoomNotFound(room_name.clone()))?;
-            Some(token)
-        }
+    // Resolve the optional room filter up front (needs the store, so done before
+    // taking the AppState lock — consistent with join/send).
+    let filter_room: Option<RoomName> = match &room {
+        Some(room_name) => Some(store.read().await.require(room_name)?),
         None => None,
     };
 
@@ -202,13 +194,13 @@ pub async fn handle_receive(
             return Err(Error::NotJoinedAnyRoom);
         }
 
-        if let Some(target) = &filter_room_token {
-            if !memberships.iter().any(|(rt, _)| rt == target) {
+        if let Some(target) = &filter_room {
+            if !memberships.iter().any(|(r, _)| r == target) {
                 return Err(Error::NotConnectedToRoom(room.clone().unwrap_or_default()));
             }
             // A room-specific receive touches only that one room's activity clock
             // at the start of the call, same granularity as `send`.
-            app_write.touch_membership(&session_token, target.as_str());
+            app_write.touch_membership(&session_token, target);
         }
 
         let inbox = app_write
@@ -232,15 +224,15 @@ pub async fn handle_receive(
 
     // Single preemptible-slot park — preempts any stale/orphaned waiter so a zombie
     // cannot steal this receive's wakeup. The filter is the room-scoping predicate:
-    // "any room" when `room` was omitted, or an exact-token match when it wasn't.
-    let wait_filter = filter_room_token.clone();
+    // "any room" when `room` was omitted, or an exact-name match when it wasn't.
+    let wait_filter = filter_room.clone();
     let outcome = park_on_inbox(
         inbox,
         deadline,
         &member_label,
         max_batch,
-        move |rt: &RoomToken| match &wait_filter {
-            Some(target) => rt == target,
+        move |r: &RoomName| match &wait_filter {
+            Some(target) => r == target,
             None => true,
         },
     )
@@ -256,23 +248,18 @@ pub async fn handle_receive(
     // evicted during the wait.
     {
         let mut app_write = app.write().await;
-        match &filter_room_token {
-            Some(target) => app_write.touch_membership(&session_token, target.as_str()),
+        match &filter_room {
+            Some(target) => app_write.touch_membership(&session_token, target),
             None => app_write.touch_all_memberships(&session_token),
         }
     }
 
     if !outcome.messages.is_empty() {
-        let room_names = resolve_room_names(store, &outcome.messages).await;
         let delivered: Vec<InboxMessage> = outcome
             .messages
             .into_iter()
             .map(|m| {
-                let room_name = room_names
-                    .get(&m.room)
-                    .cloned()
-                    .unwrap_or_else(|| "<unknown-room>".to_string());
-                let msg = InboxMessage::from_queued(m, room_name);
+                let msg = InboxMessage::from(m);
                 debug!(
                     message_id = %msg.id,
                     from = %msg.from,
@@ -334,26 +321,6 @@ pub async fn handle_receive(
     })
 }
 
-/// Resolve each delivered message's room token to a display name in one batch
-/// (one store read lock), rather than one lookup per message.
-async fn resolve_room_names(
-    store: &Arc<RwLock<RoomStore>>,
-    messages: &[QueuedMessage],
-) -> HashMap<RoomToken, String> {
-    let store_read = store.read().await;
-    messages
-        .iter()
-        .map(|m| m.room.clone())
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .filter_map(|rt| {
-            store_read
-                .verify_token(rt.as_str())
-                .map(|r| (rt.clone(), r.name.clone()))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,8 +328,8 @@ mod tests {
     use crate::{
         rooms::RoomStore,
         state::{AppState, QueuedMessage},
-        test_support::TEST_MASTER_SECRET,
-        tools::{connect::handle_connect, join::handle_join_room_token, Timeout},
+        test_support::{join_as, room_muffin},
+        tools::{connect::handle_connect, Timeout},
     };
     use std::{
         sync::Arc,
@@ -385,18 +352,15 @@ mod tests {
     ) {
         let store_path = dir.path().join("rooms.yaml");
         let mut store = RoomStore::load(store_path).unwrap();
-        let room = store
-            .create("testroom".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
+        let room = store.create("testroom".into(), 30, 50).await.unwrap();
         let store = Arc::new(RwLock::new(store));
         let app = AppState::new();
         let session = handle_connect(&app, None).await.unwrap().session_token;
-        handle_join_room_token(
+        join_as(
             &app,
             &store,
             session.clone(),
-            room.token.to_string(),
+            room_muffin(&room.name).await,
             "alice".into(),
         )
         .await
@@ -420,7 +384,7 @@ mod tests {
                         QueuedMessage {
                             id: Uuid::new_v4(),
                             from: mn(from),
-                            room: RoomToken::from(room.to_string()),
+                            room: RoomName::from(room),
                             body: body.into(),
                             enqueued_at: now,
                             expires_at: now + Duration::from_secs(300),
@@ -435,24 +399,12 @@ mod tests {
         panic!("member {member} not found in AppState");
     }
 
-    /// Fetch the room token registered for `room_name` in the test store.
-    async fn room_token_for(store: &Arc<RwLock<RoomStore>>, room_name: &str) -> String {
-        store
-            .read()
-            .await
-            .get_by_name(room_name)
-            .unwrap()
-            .token
-            .to_string()
-    }
-
     #[tokio::test]
     async fn test_receive_delivers_waiting_message() {
         // Rubric 3.1: a queued message is delivered when the member calls receive.
         let dir = TempDir::new().unwrap();
         let (app, store, session) = setup(&dir).await;
-        let room_token = room_token_for(&store, "testroom").await;
-        push_to(&app, "alice", "bob", &room_token, "hello").await;
+        push_to(&app, "alice", "bob", "testroom", "hello").await;
 
         let result = handle_receive(&app, &store, session, 1, None, None, usize::MAX)
             .await
@@ -501,10 +453,9 @@ mod tests {
         // Rubric 3.3: queued messages (within the batch cap) are returned in enqueue order.
         let dir = TempDir::new().unwrap();
         let (app, store, session) = setup(&dir).await;
-        let room_token = room_token_for(&store, "testroom").await;
-        push_to(&app, "alice", "bob", &room_token, "first").await;
-        push_to(&app, "alice", "charlie", &room_token, "second").await;
-        push_to(&app, "alice", "dave", &room_token, "third").await;
+        push_to(&app, "alice", "bob", "testroom", "first").await;
+        push_to(&app, "alice", "charlie", "testroom", "second").await;
+        push_to(&app, "alice", "dave", "testroom", "third").await;
 
         let result = handle_receive(&app, &store, session, 1, None, None, usize::MAX)
             .await
@@ -647,8 +598,7 @@ mod tests {
         // must be Timeout::None — not Timeout::Capped — even when host_cap_secs is set.
         let dir = TempDir::new().unwrap();
         let (app, store, session) = setup(&dir).await;
-        let room_token = room_token_for(&store, "testroom").await;
-        push_to(&app, "alice", "bob", &room_token, "hi").await;
+        push_to(&app, "alice", "bob", "testroom", "hi").await;
 
         // cap=60, timeout=3600: message is already queued so it's delivered immediately
         let result = handle_receive(&app, &store, session, 3600, Some(60), None, usize::MAX)
@@ -665,38 +615,32 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store_path = dir.path().join("rooms.yaml");
         let mut store = RoomStore::load(store_path).unwrap();
-        let room_a = store
-            .create("room-a".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
-        let room_b = store
-            .create("room-b".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
+        let room_a = store.create("room-a".into(), 30, 50).await.unwrap();
+        let room_b = store.create("room-b".into(), 30, 50).await.unwrap();
         let store = Arc::new(RwLock::new(store));
         let app = AppState::new();
         let session = handle_connect(&app, None).await.unwrap().session_token;
-        handle_join_room_token(
+        join_as(
             &app,
             &store,
             session.clone(),
-            room_a.token.to_string(),
+            room_muffin(&room_a.name).await,
             "alice-a".into(),
         )
         .await
         .unwrap();
-        handle_join_room_token(
+        join_as(
             &app,
             &store,
             session.clone(),
-            room_b.token.to_string(),
+            room_muffin(&room_b.name).await,
             "alice-b".into(),
         )
         .await
         .unwrap();
 
-        push_to(&app, "alice-a", "bob", room_a.token.as_str(), "from-a").await;
-        push_to(&app, "alice-b", "carol", room_b.token.as_str(), "from-b").await;
+        push_to(&app, "alice-a", "bob", "room-a", "from-a").await;
+        push_to(&app, "alice-b", "carol", "room-b", "from-b").await;
 
         let result = handle_receive(
             &app,
@@ -737,38 +681,32 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store_path = dir.path().join("rooms.yaml");
         let mut store = RoomStore::load(store_path).unwrap();
-        let room_a = store
-            .create("room-a".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
-        let room_b = store
-            .create("room-b".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
+        let room_a = store.create("room-a".into(), 30, 50).await.unwrap();
+        let room_b = store.create("room-b".into(), 30, 50).await.unwrap();
         let store = Arc::new(RwLock::new(store));
         let app = AppState::new();
         let session = handle_connect(&app, None).await.unwrap().session_token;
-        handle_join_room_token(
+        join_as(
             &app,
             &store,
             session.clone(),
-            room_a.token.to_string(),
+            room_muffin(&room_a.name).await,
             "alice-a".into(),
         )
         .await
         .unwrap();
-        handle_join_room_token(
+        join_as(
             &app,
             &store,
             session.clone(),
-            room_b.token.to_string(),
+            room_muffin(&room_b.name).await,
             "alice-b".into(),
         )
         .await
         .unwrap();
 
-        push_to(&app, "alice-a", "bob", room_a.token.as_str(), "from-a").await;
-        push_to(&app, "alice-b", "carol", room_b.token.as_str(), "from-b").await;
+        push_to(&app, "alice-a", "bob", "room-a", "from-a").await;
+        push_to(&app, "alice-b", "carol", "room-b", "from-b").await;
 
         let result = handle_receive(&app, &store, session, 1, None, None, usize::MAX)
             .await
@@ -802,19 +740,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store_path = dir.path().join("rooms.yaml");
         let mut store = RoomStore::load(store_path).unwrap();
-        store
-            .create("room-a".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
-        store
-            .create("room-b".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
+        store.create("room-a".into(), 30, 50).await.unwrap();
+        store.create("room-b".into(), 30, 50).await.unwrap();
         let store = Arc::new(RwLock::new(store));
         let app = AppState::new();
         let session = handle_connect(&app, None).await.unwrap().session_token;
-        let room_a_token = room_token_for(&store, "room-a").await;
-        handle_join_room_token(&app, &store, session.clone(), room_a_token, "alice".into())
+        let muffin_a = room_muffin("room-a").await;
+        join_as(&app, &store, session.clone(), muffin_a, "alice".into())
             .await
             .unwrap();
 
@@ -893,7 +825,7 @@ mod tests {
                 QueuedMessage {
                     id: Uuid::new_v4(),
                     from: mn("bob"),
-                    room: RoomToken::from("rt".to_string()),
+                    room: RoomName::from("rt"),
                     body: "reply".into(),
                     enqueued_at: now,
                     expires_at: now + Duration::from_secs(60),
@@ -928,9 +860,8 @@ mod tests {
         // first, and reports how many are still queued.
         let dir = TempDir::new().unwrap();
         let (app, store, session) = setup(&dir).await;
-        let rt = room_token_for(&store, "testroom").await;
         for i in 0..5 {
-            push_to(&app, "alice", "bob", &rt, &format!("m{i}")).await;
+            push_to(&app, "alice", "bob", "testroom", &format!("m{i}")).await;
         }
 
         let first = handle_receive(&app, &store, session.clone(), 1, None, None, 3)
@@ -949,9 +880,8 @@ mod tests {
         // is lost across successive capped drains.
         let dir = TempDir::new().unwrap();
         let (app, store, session) = setup(&dir).await;
-        let rt = room_token_for(&store, "testroom").await;
         for i in 0..7 {
-            push_to(&app, "alice", "bob", &rt, &format!("m{i}")).await;
+            push_to(&app, "alice", "bob", "testroom", &format!("m{i}")).await;
         }
 
         let mut seen = Vec::new();
@@ -985,23 +915,17 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store_path = dir.path().join("rooms.yaml");
         let mut store = RoomStore::load(store_path).unwrap();
-        let room_a = store
-            .create("room-a".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
-        let room_b = store
-            .create("room-b".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
+        let room_a = store.create("room-a".into(), 30, 50).await.unwrap();
+        let room_b = store.create("room-b".into(), 30, 50).await.unwrap();
         let store = Arc::new(RwLock::new(store));
         let app = AppState::new();
         let session = handle_connect(&app, None).await.unwrap().session_token;
         for (room, name) in [(&room_a, "alice-a"), (&room_b, "alice-b")] {
-            handle_join_room_token(
+            join_as(
                 &app,
                 &store,
                 session.clone(),
-                room.token.to_string(),
+                room_muffin(&room.name).await,
                 name.into(),
             )
             .await
@@ -1009,12 +933,12 @@ mod tests {
         }
         // Interleave: b0 a0 b1 a1 a2 b2
         for (who, rt, body) in [
-            ("alice-b", room_b.token.as_str(), "b0"),
-            ("alice-a", room_a.token.as_str(), "a0"),
-            ("alice-b", room_b.token.as_str(), "b1"),
-            ("alice-a", room_a.token.as_str(), "a1"),
-            ("alice-a", room_a.token.as_str(), "a2"),
-            ("alice-b", room_b.token.as_str(), "b2"),
+            ("alice-b", "room-b", "b0"),
+            ("alice-a", "room-a", "a0"),
+            ("alice-b", "room-b", "b1"),
+            ("alice-a", "room-a", "a1"),
+            ("alice-a", "room-a", "a2"),
+            ("alice-b", "room-b", "b2"),
         ] {
             push_to(&app, who, "peer", rt, body).await;
         }

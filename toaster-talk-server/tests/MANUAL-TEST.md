@@ -81,16 +81,15 @@ driven by the probe brief below are proven to work and sidestep all three.
 ### Note: connect/join split (read before running any scenario below)
 
 `connect` is a pure identity mint — it takes at most `old_session_token` and
-never a room/seat token or member name. Every room membership, including a
+never a muffin or member name. Every room membership, including a
 probe's very first, is created by a separate `join` call: `join` with
-`session_token` + `seat_token` + `member_name` (or `room_token` +
-`member_name`). Wherever the scenarios below say a probe "connects (seat)",
-read that as **connect (mint a session token) then join with the seat token** —
+`session_token` + `muffin` (and `member_name` with a room muffin). Wherever the scenarios below say a probe "connects (seat)",
+read that as **connect (mint a session token) then join with the seat muffin** —
 two calls, not one. Wherever they say a probe "reconnects (connect again with
 its seat → supersede)", read that as: **connect fresh (roomless, no
-`old_session_token` — the seat token itself proves identity) then join again
-with the same seat token** — the `join`
-seat-token branch is what unconditionally evicts and supersedes the prior
+`old_session_token` — the seat muffin itself proves identity) then join again
+with the same seat muffin** — the `join`
+seat-muffin branch is what unconditionally evicts and supersedes the prior
 holder, exactly as `connect`'s seat path used to. `connect`'s `old_session_token`
 is a different thing now: it rotates and *invalidates* an existing session
 (and every room membership under it) with no carryover — it is never the right
@@ -100,11 +99,11 @@ tool for "reconnect to my room," which is what these older scenarios mean by
 ### Probe management commands (dev CLI)
 
 ```sh
-DEV="target/release/toaster-talk-cli --socket /tmp/toaster-talk-dev/mgmt.sock --token-dir target/dev-instance/tokens"
+DEV="target/release/toaster-talk-cli --socket /tmp/toaster-talk-dev/mgmt.sock --muffin-dir target/dev-instance/muffins"
 $DEV addrm devroom                 # create the test room
-$DEV addmb devroom probe_a         # seat → target/dev-instance/tokens/user/devroom/probe_a.tok
+$DEV addmb devroom probe_a         # seat → target/dev-instance/muffins/user/devroom/probe_a.mfn
 $DEV dump | yq '...'               # ground-truth snapshot
-$DEV delmb devroom probe_a         # evict + delete seat (cleanup)
+$DEV kckm devroom probe_a          # evict (cleanup)
 ```
 
 ---
@@ -143,8 +142,8 @@ target/dev-instance/scratch/ (never the repo root) — but the steps below shoul
 require one.
 
 Identity: room "<ROOM>", member "<MEMBER>".
-Seat token file: <ABS PATH>/target/dev-instance/tokens/user/<ROOM>/<MEMBER>.tok
-(3 lines: room, member, seat token.)
+Seat muffin file: <ABS PATH>/target/dev-instance/muffins/user/<ROOM>/<MEMBER>.mfn
+(1 line, which is the muffin.)
 
 Steps:
 1. Call the mcp__ToasterTalkDev__ tool the step needs DIRECTLY. Only if it is not in
@@ -152,8 +151,8 @@ Steps:
    mcp__ToasterTalkDev__join,mcp__ToasterTalkDev__send,mcp__ToasterTalkDev__receive",
    then call it.
 2. Call connect (no arguments) to obtain session_token. Then call join with that
-   session_token, your seat_token, and member_name — this attaches your room
-   membership. (Two calls — connect never takes a room/seat token or member name.)
+   session_token and your muffin — this attaches your room
+   membership. (Two calls — connect never takes a muffin or member name.)
 3. <the specific step(s) for this scenario>
 Report: <exactly what to report>.
 ```
@@ -218,14 +217,9 @@ cry wolf during healthy in-flight traffic.
 1. probe_a `send` to probe_b with `await_reply_secs=30` (parks).
 2. While parked, **dump the invariants**.
 
-**Observed:** probe_b shows `receive_active: false, arc_strong_count: 3` (the sender
-legitimately holds two clones of the recipient inbox), and the dump emits:
-```
-WARN: member 'probe_b' ... no active receive slot but ... 2 extra Arc holder(s) ...
-      likely orphaned ... these can steal message wakeups
-```
-This is a **false positive** — nothing is orphaned; it clears the instant the send
-completes (arc → 1).
+While parked, probe_b shows `receive_active: false` with a raised `arc_strong_count`,
+because the sender legitimately holds clones of the recipient inbox. `reply_waiters: 1`
+accounts for them, so the dump must not report orphaned Arc holders.
 
 | | Result |
 |---|---|
@@ -331,7 +325,7 @@ the blind spot ANTI-PATTERNS #5/#7/#9 flag for `cargo test`.
 1. probe_a calls `connect` (no arguments) and captures `session_token_1`.
 2. probe_a calls `receive` (`timeout_secs=3`) with `session_token_1`, **before any
    `join`**. Report the exact error text verbatim.
-3. probe_a calls `join` with `session_token_1`, its seat token, and its member name.
+3. probe_a calls `join` with `session_token_1`, and its seat muffin.
    **Dump-verify** probe_a now appears under `devroom` with `session_in_map: true`.
 4. probe_b sends probe_a a fire-and-forget `MSG-BEFORE-ROTATE`. **Dump-verify**
    probe_a's session inbox shows `queue_depth: 1`.
@@ -353,7 +347,7 @@ the blind spot ANTI-PATTERNS #5/#7/#9 flag for `cargo test`.
   `old_session_token` rotation does not carry over room membership or queued mail
   (TDD 1a.4). Recovery requires an explicit `join` with `session_token_2` (not
   exercised further here — MT-1's queue-transfer guarantee is scoped to `join`'s
-  seat-token supersede, not to `connect` rotation).
+  seat-muffin supersede, not to `connect` rotation).
 
 | | Result |
 |---|---|
@@ -375,7 +369,7 @@ probe_a in it (`$DEV addmb devroom2 probe_a`) in addition to its existing
 
 **Steps:**
 1. probe_a: `connect` → `session_token`. `join` `devroom` with its `devroom` seat
-   token. `join` `devroom2` with its `devroom2` seat token (same session_token
+   muffin. `join` `devroom2` with its `devroom2` seat muffin (same session_token
    both times). **Dump-verify:** exactly one `sessions:` entry for probe_a's
    session prefix, with `memberships:` listing both `devroom/probe_a` and
    `devroom2/probe_a`.
@@ -496,10 +490,50 @@ individually — the first run of this scenario hit exactly this and produced a 
 | **Expected** | `leave` behaves identically to the CLI's `kckm` for partial vs. last-membership teardown, verified over the real transport and confirmed by dump rather than assumption. |
 | **CONFIRMED 2026-09-14** | All steps passed as documented: step 2 returned `{room: "devroom", member_name: "probe_a"}`; step 4's `members devroom2` confirmed the surviving membership and session were untouched; step 5 returned `{room: "devroom2", member_name: "probe_a"}`; step 7 failed with an invalid/expired session token; the immediate CLI `dump` showed `sessions: []`, `session_map_size: 0`, and `"OK: all invariants satisfied"`. |
 
+### MT-11 — Kick and burn against an agent that rejoins at once (TDD M.24, M.22, M.23)
+
+**Purpose:** a member whose client rejoins the moment it is evicted must not get back in
+with a burnt muffin, while a replacement for the same seat works.
+
+**Steps:**
+1. `$DEV addmb devroom probe_a` twice, giving `probe_a.mfn` and `probe_a.1.mfn`.
+2. probe_a connects and joins with `probe_a.mfn`, then calls `receive` (`timeout_secs=25`).
+   Its brief says: when that call returns, for whatever reason, connect and join again with
+   `probe_a.mfn` at once, up to five times, reporting each result verbatim.
+3. **Dump-verify** probe_a `receive_active: true`.
+4. Operator runs `$DEV kckm --burn devroom probe_a`. Note its output.
+5. **Dump-verify** probe_a is absent from `devroom`, now and after its last attempt.
+6. probe_a connects and joins with `probe_a.1.mfn`.
+7. Operator runs `$DEV unburn target/dev-instance/muffins/user/devroom/probe_a.mfn`, and
+   probe_a connects and joins with that file.
+
+| | Result |
+|---|---|
+| **Expected** | Step 4 lists probe_a as evicted, and its parked `receive` returns promptly. All five joins report that the muffin is burnt. Steps 6 and 7 both succeed. |
+
+### MT-12 — Removing a key evicts only its members (TDD M.12, M.13, M.29)
+
+**Purpose:** a finished key rotation reaches live sessions, and only those that joined with
+the old key's muffins.
+
+**Steps:**
+1. probe_a connects and joins with its seat muffin, then parks in `receive`
+   (`timeout_secs=25`).
+2. Operator runs `$DEV addkey`, then `$DEV addmb devroom probe_b`.
+3. probe_b connects, joins with that new muffin and parks the same way. **Dump-verify** both show
+   `receive_active: true`.
+4. Operator runs `$DEV lskey`, then `$DEV delkey <old id>`.
+5. **Dump-verify** probe_a is gone, and probe_b still shows `receive_active: true`.
+6. probe_a connects and joins with its old muffin again. Report the exact error text.
+
+| | Result |
+|---|---|
+| **Expected** | Step 4 lists `devroom/probe_a` and nobody else, and probe_a's `receive` returns promptly. Step 6 is refused as not authentic. |
+
 ---
 
 ## Cleanup
 
 `make dev-down` stops the instance and wipes `/tmp/toaster-talk-dev/` and the dev
-token dir. Always run it — a lingering dev instance on :6678 is harmless but untidy.
-Delete stray probe seats mid-run with `$DEV delmb devroom <member>`.
+muffin dir. Always run it — a lingering dev instance on :6678 is harmless but untidy.
+Evict stray probes mid-run with `$DEV kckm devroom <member>`.

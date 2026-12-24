@@ -14,7 +14,7 @@ use toaster_talk_server::{
     error::Error,
     rooms::RoomStore,
     state::AppState,
-    tools::{connect::handle_connect, join::handle_join_room_token, send::handle_send},
+    tools::{connect::handle_connect, send::handle_send},
 };
 use tokio::sync::RwLock;
 
@@ -34,7 +34,7 @@ async fn test_join_duplicate_member_name() {
 
     // A second, independent session tries to join as "alice" — must be rejected.
     let second_session = handle_connect(&app, None).await.unwrap().session_token;
-    let result = handle_join_room_token(&app, &store, second_session, room, "alice".into()).await;
+    let result = common::join_as(&app, &store, second_session, room, "alice".into()).await;
     assert!(
         matches!(result.unwrap_err(), Error::MemberNameTaken(_)),
         "duplicate name from a different session must be rejected"
@@ -58,12 +58,11 @@ async fn test_join_rejects_rejoining_own_room() {
 
     let room = common::create_room(&store, "room1").await;
     let session = handle_connect(&app, None).await.unwrap().session_token;
-    handle_join_room_token(&app, &store, session.clone(), room.clone(), "alice".into())
+    common::join_as(&app, &store, session.clone(), room.clone(), "alice".into())
         .await
         .unwrap();
 
-    let result =
-        handle_join_room_token(&app, &store, session.clone(), room, "alice-again".into()).await;
+    let result = common::join_as(&app, &store, session.clone(), room, "alice-again".into()).await;
     assert!(
         matches!(result.unwrap_err(), Error::AlreadyJoinedRoom(_)),
         "rejoining the same room with the same session must be rejected, not a no-op"
@@ -128,8 +127,8 @@ async fn test_stale_session_after_restart() {
 
 /// Rubric 1a.2: after a server restart, an agent can reconnect — `connect` mints
 /// a fresh session exactly as it would on a first connect (there is no
-/// distinction) — and then recovers its room via `join` using the same room
-/// token. Room state is persisted to disk and survives the restart; only
+/// distinction) — and then recovers its room via `join` with the same
+/// muffin (M.11). Room state is persisted to disk and survives the restart; only
 /// in-memory session state is lost.
 #[tokio::test]
 async fn test_connect_after_server_restart_then_join() {
@@ -137,7 +136,7 @@ async fn test_connect_after_server_restart_then_join() {
     let store_path = dir.path().join("rooms.yaml");
 
     // --- Before restart ---
-    let room_token = {
+    let muffin = {
         let store = Arc::new(RwLock::new(RoomStore::load(store_path.clone()).unwrap()));
         common::create_room(&store, "persistent-room").await
         // store dropped here — written to disk
@@ -151,11 +150,11 @@ async fn test_connect_after_server_restart_then_join() {
         .await
         .unwrap()
         .session_token;
-    let result = handle_join_room_token(
+    let result = common::join_as(
         &fresh_app,
         &fresh_store,
         session.clone(),
-        room_token,
+        muffin,
         "qa".into(),
     )
     .await;

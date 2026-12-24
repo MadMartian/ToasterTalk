@@ -9,7 +9,9 @@
 
 bind        = "127.0.0.1"                       # localhost only — never expose the dev instance
 port        = 6678                              # dev port (prod is 16669)
-log_level   = "debug"                           # verbose: manual tests read the logs
+# Verbose, because the manual tests read the logs. Naming rmcp lifts the cap that keeps
+# its request logging, and so the credentials in each request, out of the log.
+log_level   = "debug,rmcp=debug"
 mgmt_socket = "/tmp/toaster-talk-dev/mgmt.sock"
 
 # Resolved relative to THIS file's directory (deploy/), so it is cwd-independent.

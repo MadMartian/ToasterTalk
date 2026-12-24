@@ -6,7 +6,7 @@ SERVICE_NAME := toaster-talk
 DEV_STATE    := target/dev-instance
 DEV_TMP      := /tmp/toaster-talk-dev
 DEV_SOCK     := $(DEV_TMP)/mgmt.sock
-DEV_CLI      := target/release/toaster-talk-cli --socket $(DEV_SOCK) --token-dir $(DEV_STATE)/tokens
+DEV_CLI      := target/release/toaster-talk-cli --socket $(DEV_SOCK) --muffin-dir $(DEV_STATE)/muffins
 # Scratch space for anything the orchestrator/probes create during a manual-test
 # run (throwaway scripts, curl output, ad-hoc dumps) — never the repo root.
 # Gitignored via /target, wiped every dev-down alongside the rest of dev state.
@@ -15,14 +15,16 @@ DEV_CERT     := $(DEV_STATE)/tls.crt
 DEV_KEY      := $(DEV_STATE)/tls.key
 
 # `TLS=1` runs the same dev instance over HTTPS with a throwaway self-signed
-# certificate, which the manual-test session is told to trust.
+# certificate, which the manual-test session is told to trust. The trust goes through
+# --settings because an `env` entry in the operator's ~/.claude/settings.json overrides
+# the process environment, so a plain NODE_EXTRA_CA_CERTS=... prefix can be ignored.
 ifdef TLS
 DEV_SERVER_ENV := TOASTER_TLS_CERT=$(DEV_CERT) TOASTER_TLS_KEY=$(DEV_KEY)
-DEV_CLIENT_ENV := NODE_EXTRA_CA_CERTS=$(abspath $(DEV_CERT))
+DEV_CLIENT_ARGS := --settings '{"env":{"NODE_EXTRA_CA_CERTS":"$(abspath $(DEV_CERT))"}}'
 DEV_MCP        := deploy/dev-mcp-tls.json
 else
 DEV_SERVER_ENV :=
-DEV_CLIENT_ENV :=
+DEV_CLIENT_ARGS :=
 DEV_MCP        := deploy/dev-mcp.json
 endif
 
@@ -38,7 +40,7 @@ build:
 # toaster-talk-server/tests/MANUAL-TEST.md.
 
 dev-up: build
-	@mkdir -p $(DEV_TMP) $(DEV_STATE)/tokens $(DEV_SCRATCH)
+	@mkdir -p $(DEV_TMP) $(DEV_STATE)/muffins $(DEV_SCRATCH)
 	@test -s $(DEV_STATE)/master.key || { \
 		head -c 48 /dev/urandom | base64 | tr -d '\n' > $(DEV_STATE)/master.key; \
 		chmod 600 $(DEV_STATE)/master.key; echo "generated dev master key"; }
@@ -65,7 +67,7 @@ dev-down:
 		kill $$(cat $(DEV_STATE)/dev.pid) 2>/dev/null || true; \
 		rm -f $(DEV_STATE)/dev.pid; echo "dev instance stopped"; \
 	else echo "no dev instance running"; fi
-	@rm -rf $(DEV_TMP) $(DEV_STATE)/tokens $(DEV_SCRATCH)
+	@rm -rf $(DEV_TMP) $(DEV_STATE)/muffins $(DEV_SCRATCH)
 	@echo "dev state wiped (master.key retained at $(DEV_STATE)/master.key)"
 
 dev-status:
@@ -86,7 +88,7 @@ MANUAL_TOOLS := Task Read ToolSearch SendMessage \
 	mcp__ToasterTalkDev__* \
 	'Bash(target/release/toaster-talk-cli:*)' 'Bash(yq:*)'
 manual-test: dev-up
-	$(DEV_CLIENT_ENV) claude --mcp-config $(DEV_MCP) --strict-mcp-config \
+	claude --mcp-config $(DEV_MCP) --strict-mcp-config $(DEV_CLIENT_ARGS) \
 		--append-system-prompt-file toaster-talk-server/tests/orchestrator-brief.md \
 		--allowedTools $(MANUAL_TOOLS) \
 		-p "$(BRIEF)"; $(MAKE) dev-down

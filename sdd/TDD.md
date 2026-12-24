@@ -15,9 +15,10 @@
 | 9 | Error handling | 9.1 – 9.7   |
 | 10 | Room Management & Member Lifecycle | 10.1 – 10.30, 10.10b, 10.13b |
 | 11 | Room & Member Name Validation | 11.1, 11.1b, 11.2, 11.3 |
-| 12 | Seat Tokens | 12.1 – 12.8 |
-| 13 | Diagnostics | 13.1 – 13.13 |
+| 12 | Seats | 12.2, 12.3, 12.5 – 12.7 |
+| 13 | Diagnostics | 13.1 – 13.14 |
 | 14 | Transport Encryption | 14.1 – 14.7 |
+| M | Muffins | M.1 – M.30 |
 
 ---
 
@@ -44,7 +45,7 @@
 - **Given** an agent holds a still-valid `session_token` from a prior `connect`, with one or more room memberships under it
 - **When** the agent calls `connect` again supplying that value as `old_session_token`
 - **Then** the previous session token is invalidated immediately and a new, roomless session token is issued
-- **And** none of the old session's room memberships or queued messages transfer automatically — the agent must call `join` again for each room it wants to resume, using the room or seat token it still holds
+- **And** none of the old session's room memberships or queued messages transfer automatically — the agent must call `join` again for each room it wants to resume, using the muffin it still holds
 - **And** this bounds a leaked `session_token` to identity-rotation only: possessing it alone can never recover a room without also holding that room's own credential
 
 ### 1a.5
@@ -63,7 +64,7 @@
 ### 1b.1
 - **Given** the MCP server is connected
 - **When** the agent determines it must join a ToasterTalk MCP room for the first time
-- **Then** the agent must find the correct token for the room name that was requested, and use this to join the room
+- **Then** the agent must find the muffin for the room name that was requested, and use this to join the room
 
 ### 1b.2
 - **Given** the MCP server is connected but the agent has not joined a room yet
@@ -76,10 +77,9 @@
 - **Then** the MCP server will reject the join attempt with an error, indicating that the name is already in use
 
 ### 1b.4
-- **Given** an agent has determined a room or seat token to use, but it is not valid and/or expired
-- **When** the agent attempts to join the room
-- **Then** the MCP server will reject the join attempt with an error, indicating that the room token (or seat token) is invalid or 
-  expired
+- **Given** a muffin that the server does not accept
+- **When** an agent attempts to join a room with it
+- **Then** the MCP server will reject the join attempt with an error stating why
 
 ### 1b.5
 - **Given** an agent has a valid session token
@@ -98,11 +98,11 @@
 - **Then** the MCP server returns an error message indicating that the agent has already joined that room
 
 ### 1b.8
-- **Given** an agent's `join` (room token or seat token) has verified its credential
-- **When** the operator deletes that room (or, for a seat join, that seat) at the same moment
-- **Then** either the join is rejected exactly as a join against the already-deleted credential would be, or the join
-  completes first and the deletion then evicts the new membership — a membership is never left attached to a room or
-  seat that no longer exists
+- **Given** an agent's `join` has verified its muffin
+- **When** the operator withdraws what that join relies on at the same moment, by deleting the room, burning the muffin
+  or removing the key that signed it
+- **Then** either the join is rejected as though that had already happened, or the join completes first and the new
+  membership is then evicted — a membership that should have gone is never left behind
 
 ---
 
@@ -422,7 +422,7 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **Then** the server keeps running on the original value for that setting, logs a warning identifying each ignored change, and continues to apply every other (reloadable) change
 
 ### 8.15
-- **Given** the operator hand-edits the room store (for example extending a room's or seat's expiry) while the server is running
+- **Given** the operator hand-edits the room store (for example extending a room's expiry) while the server is running
 - **When** a configuration reload is triggered
 - **Then** the new expiry takes effect without a restart, and no live connection or session is dropped
 
@@ -491,7 +491,7 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 
 ### 9.7
 - **Given** a tool call includes a field that tool does not accept — for example a stale client calling `connect` with
-  the pre-connect/join-split `member_name`/`room_token` arguments
+  the pre-connect/join-split `member_name` argument
 - **When** the server deserializes the call's parameters
 - **Then** the call is rejected with a structured validation error naming the problem, rather than silently dropping
   the unrecognized field and proceeding as if it had never been sent
@@ -501,12 +501,12 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 ### 10.1
 - **Given** a human operator is using the CLI to manage the server
 - **When** a room is created
-- **Then** a token file is created and the room is registered with the server
+- **Then** a room muffin file is created and the room is registered with the server
 
 ### 10.2
 - **Given** a human operator is using the CLI to manage the server
 - **When** a room is deleted
-- **Then** the room is unregistered with the server, invalidating the token
+- **Then** the room is unregistered with the server, and its muffins are refused while no room has its name
 
 ### 10.3
 - **Given** a human operator is using the CLI to manage the server
@@ -516,11 +516,11 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 ### 10.4
 - **Given** a room's TTL has elapsed
 - **When** the server routinely checks for expired rooms
-- **Then** the room is deleted, its token invalidated, and any / all members are kicked from the room
+- **Then** the room is deleted, its muffins are refused, and any / all members are kicked from the room
 
 ### 10.5
-- **When** a token is deleted via the CLI
-- **Then** the server invalidates the token but any associated token file is left intact
+- **When** a room is deleted via the CLI
+- **Then** any associated muffin file is left intact
 
 ### 10.6
 - **Given** a human operator is using the CLI to manage the server
@@ -546,7 +546,7 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 
 ### 10.10
 - **Given** a member is connected to a room and currently blocked in a long-timeout `receive` **or** a send-with-reply reply-wait, and this eviction empties the last (or only) room membership the session holds
-- **When** that member is evicted by any path — operator CLI (`kckm`, `kckall`, room deletion `delrm`), idle TTL, room expiry, a seat-holder supersede, or a voluntary `leave`
+- **When** that member is evicted by any path — operator CLI (`kckm`, `kckall`, room deletion `delrm`), idle TTL, burning, key removal, room expiry, a seat-holder supersede, or a voluntary `leave`
 - **Then** the member's in-flight blocking call is aborted and returns promptly — it does **not** stay parked until its `timeout_secs` elapses
 
 ### 10.10b
@@ -555,7 +555,7 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **Then** the in-flight blocking call is **not** aborted by that eviction alone, it is unaffected by that eviction
 
 ### 10.11
-- **Given** a member who joined with a plain room token has been idle (no tool activity) for longer than the configured non-seat member idle TTL
+- **Given** a member who joined with a room muffin has been idle (no tool activity) for longer than the configured non-seat member idle TTL
 - **When** the server runs its periodic sweep
 - **Then** that member is evicted — their session is invalidated and they are removed from the room — while the room itself and other members remain
 
@@ -565,20 +565,20 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **Then** that member is **not** idle-evicted while the wait is live — an actively waiting agent is treated as alive
 
 ### 10.13
-- **Given** a member who joined with a reserved seat token whose client has gone away — it has been idle (no tool activity) longer than the configured dead-seat window and is **not** actively waiting for messages
+- **Given** a member who joined with a seat muffin whose client has gone away — it has been idle (no tool activity) longer than the configured dead-seat window and is **not** actively waiting for messages
 - **When** the server runs its periodic sweep
 - **Then** that dead seat is reaped — its session is invalidated and it is removed from the room — so that a sender to it is promptly told the recipient is gone, rather than having messages silently pile up in an inbox no live client will ever drain
 - **And** this dead-seat reaping is generous by default and can be turned off by configuration, restoring the historical behavior in which seats are never idle-evicted
 
 ### 10.13b
-- **Given** a member who joined with a reserved seat token is actively parked in a blocking `receive` (or send-with-reply reply-wait), however long the clock says it has been idle
+- **Given** a member who joined with a seat muffin is actively parked in a blocking `receive` (or send-with-reply reply-wait), however long the clock says it has been idle
 - **When** the server runs its periodic sweep
 - **Then** that seat is **not** reaped — an actively waiting seat agent is treated as alive, which is why a well-behaved persistent seat (one that holds a long receive) is always safe and only genuinely dead seats are reaped
 
 ### 10.14
-- **Given** a member whose name collides with a reserved seat, but who connected via the unprivileged room-token path (not the seat token)
+- **Given** a member who joined with a room muffin, under a name for which a seat muffin also exists
 - **When** that member sits idle past the idle TTL and the sweep runs
-- **Then** that member **is** idle-evicted — exemption is conferred by the authentication method used, never by the member's name, so a name collision cannot buy immortality through the unprivileged path
+- **Then** that member **is** idle-evicted — exemption is conferred by the authentication method used, never by the member's name, so a name collision cannot buy immortality with the unprivileged credential
 
 ### 10.15
 - **Given** a room contains members, including at least one seat-authed member
@@ -609,10 +609,9 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **And** the window slides with continued activity, so an actively working agent is never idle-evicted (the TTL measures inactivity, not session age)
 
 ### 10.20
-- **Given** a message has been queued for a member — sent while the member's prior session was briefly away, or queued but not yet drained — and the member then reconnects (superseding its prior session)
+- **Given** a message has been queued for a member — sent while the member's prior session was briefly away, or queued but not yet drained — and the member then reconnects with its seat muffin (superseding its prior session)
 - **When** the reconnected member performs a `receive`
 - **Then** the still-valid (non-expired) queued messages are delivered to it — carried over from the prior session's inbox rather than silently discarded — with their original expiry preserved (not reset)
-- **And** this holds for both reconnect paths: a seat-holder reconnect, and a room-token member reconnecting with its prior session token
 
 ### 10.21
 - **Given** an agent is evicted from a room
@@ -626,13 +625,14 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 
 ### 10.23
 - **Given** a human operator is using the CLI to manage the server
-- **When** they create, delete, or kick-all across several rooms (`addrm`, `delrm`, `kckall`), or add or delete several members of one room (`addmb`, `delmb`), in a single command
+- **When** they create, delete, or kick-all across several rooms (`addrm`, `delrm`, `kckall`), add several members to one room (`addmb`), or burn or unburn several muffins (`burn`, `unburn`), in a single command
 - **Then** each distinct name is processed independently, in the order given, and the CLI reports the outcome of every item; a name repeated on the command line is processed once
 
 ### 10.24
-- **Given** the CLI is about to write a room or seat token file
-- **When** a file at the target name — or at one of its numeric-suffix variants — already holds exactly the contents about to be written
-- **Then** that file is reused and no additional file is created; a differing file at the name still gets the next free numeric suffix, never an overwrite
+- **Given** the CLI is about to write a muffin file
+- **When** a file for an earlier muffin already has that name
+- **Then** the earlier file is left as it is, and the new muffin gets a numbered name of its own, so that the operator
+  still holds each one and can burn it
 
 ### 10.25
 - **Given** a batch command in which some items can be applied and others cannot (unknown room, unknown member, invalid name)
@@ -640,34 +640,34 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **Then** the items that can succeed are applied, each failed item is reported with its name, and the CLI exits non-zero because at least one item failed
 
 ### 10.26
-- **Given** a room already exists (with or without seats and connected members)
+- **Given** a room already exists (with or without connected members)
 - **When** the operator runs `addrm` naming it — alone or in a batch, and without `-f`/`--force`
-- **Then** the room is never silently replaced: its seats, seat token files, timestamps and members are left exactly as they were
-- **And** at an interactive terminal the CLI asks, per existing room, whether to overwrite it (dropping all its seats), defaulting to No; a declined room is skipped and reported, the rest of the batch still proceeds, and the CLI exits non-zero because that room was not (re)created
+- **Then** the room is never silently replaced: its timestamps and members are left exactly as they were
+- **And** at an interactive terminal the CLI asks, per existing room, whether to overwrite it, defaulting to No; a declined room is skipped and reported, the rest of the batch still proceeds, and the CLI exits non-zero because that room was not (re)created
 - **And** without an interactive terminal the CLI does not prompt: it reports each existing room as an error naming `--force` and exits non-zero, while any new names in the same batch are still created
 - **And** a name repeated within one `addrm` command is processed once, so a repeat can never replace the room its first occurrence just created
 
 ### 10.27
-- **Given** a room already exists with seats and connected members
+- **Given** a room already exists with connected members
 - **When** the operator runs `addrm --force` (or `-f`) naming it, or confirms the overwrite at the prompt
-- **Then** the room is replaced: its room token is unchanged (and its token file reused), but all of its seats are dropped so their seat tokens no longer authenticate, its created and expiry timestamps are reset to the new TTL, and its connected members are evicted
+- **Then** its created and expiry timestamps are reset to the new TTL and its connected members are evicted, while its muffins continue to work
 - **And** the CLI reports the room as overwritten rather than created
 
 ### 10.28
-- **Given** a live room with seats
+- **Given** a live room
 - **When** the operator refreshes it via the CLI
-- **Then** the room and all of its live seats last as long as if they had been newly created, and their tokens and the
-  connected members are unaffected
+- **Then** the room lasts as long as if it had been newly created, and its muffins and the connected members are
+  unaffected
 
 ### 10.29
-- **Given** a room or seat that already expires later than a newly created one would
+- **Given** a room that already expires later than a newly created one would
 - **When** the operator refreshes it via the CLI
 - **Then** its expiry is unchanged and the CLI says so
 
 ### 10.30
-- **Given** a room or seat that has expired
+- **Given** a room that has expired
 - **When** the operator refreshes it via the CLI
-- **Then** the request is refused and its token remains invalid
+- **Then** the request is refused and its muffins remain refused
 
 ## 11. Room & Member Name Validation
 
@@ -691,16 +691,11 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **When** it does not meet the minimum length requirements
 - **Then** the name is rejected as invalid with a descriptive error
 
-## 12. Seat Tokens
-
-### 12.1
-- **Given** a member seat token is created via the CLI tool
-- **When** it is used to join a room with the correct name
-- **Then** the member is added to the room and their session is validated
+## 12. Seats
 
 ### 12.2
-- **Given** a member has a valid seat token and a member of the same name exists in the room
-- **When** the agent joins the room with this seat token
+- **Given** a member has a valid seat muffin and a member of the same name exists in the room
+- **When** the agent joins the room with it
 - **Then** the existing member in the room is evicted from that room and replaced by the new member
 - **And** if the evicted member was blocked in a `receive`, that call is aborted and returns promptly rather than waiting out its `timeout_secs`
 
@@ -709,23 +704,18 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 - **When** when this agent makes a subsequent call wit the same old session token
 - **Then** the server returns an `InvalidSessionToken`
 
-### 12.4
-- **Given** a seat token has been deleted via the CLI
-- **When** an agent attempts to connect using this token
-- **Then** the request is rejected with a descriptive authentication error
-
 ### 12.5
-- **Given** an operator creates a seat for a member in a room via the CLI
-- **When** the seat token file is written to disk
-- **Then** it is placed at `tokens/user/<room>/<member>.tok` — the room name as a subdirectory and the member name as the filename (both filesystem-sanitised), mode `0600`
-- **And** if that path already exists, an incrementing numeric suffix (`_1`, `_2`, …) is appended within the same room subdirectory rather than overwriting
+- **Given** an operator bakes a seat muffin for a member of a room via the CLI
+- **When** the muffin file is written to disk
+- **Then** it is placed under a folder for its room and named after its seat, readable by its owner only, so that an
+  agent can find it by path
 
 ### 12.6
-- **Given** two live agents hold the same seat token and keep joining with it, superseding each other
+- **Given** two live agents hold the same seat muffin and keep joining with it, superseding each other
 - **When** the seat is superseded more than the configured threshold of times within the configured window
 - **Then** the server logs a warning naming the room and member as possible seat credential contention (never any
-  token), and freezes the seat for the configured hold-down
-- **And** while frozen, a seat-token join that would supersede the current holder is rejected with a distinct
+  credential), and freezes the seat for the configured hold-down
+- **And** while frozen, a join that would supersede the current holder is rejected with a distinct
   `SeatContention` error stating how long the freeze lasts, and the current holder keeps its membership — the
   ping-pong ends with one winner
 - **And** a frozen seat that currently has no holder can still be claimed
@@ -733,13 +723,8 @@ This section implies rubrics from section 3 (Receive) and rubrics 2.4-2.6 from s
 ### 12.7
 - **Given** a seat is frozen for credential contention
 - **When** the hold-down lapses, or the operator kicks that member (`kckm`), kicks the whole room (`kckall`), or
-  deletes the seat (`delmb`)
-- **Then** the freeze and its supersession history are cleared, and the next superseding seat-token join is accepted
-
-### 12.8
-- **Given** a live seat that expires before its room does
-- **When** the operator refreshes only that seat via the CLI
-- **Then** the seat lasts as long as the room, and the room and its other seats are unchanged
+  burns the muffin the holder joined with
+- **Then** the freeze and its supersession history are cleared, and the next superseding join is accepted
 
 ## 13. Diagnostics
 
@@ -784,7 +769,7 @@ receive without restarting the server or kicking members.
 - **Given** the dump contains session tokens and other secret-bearing identifiers
 - **When** the output is produced
 - **Then** no full secret appears anywhere — only a fixed-length prefix (at most 8 characters) is
-  emitted; room tokens and seat tokens are never written to the dump in any form
+  emitted; muffins are never written to the dump in any form
 
 ### 13.7
 - **Given** an inbox has its receive slot marked active but no live receiver holds it (the active
@@ -811,9 +796,9 @@ receive without restarting the server or kicking members.
   does not cry wolf on it
 
 ### 13.10
-- **Given** a room has both seat-authed and room-token-authed members
+- **Given** a room has both seat-authed and room-muffin members
 - **When** the diagnostic dump is produced
-- **Then** each member's entry shows how they authenticated and their idle-eviction status — a room-token member shows a
+- **Then** each member's entry shows how they authenticated and their idle-eviction status — a room-muffin member shows a
   countdown (seconds remaining until idle eviction); a seat-authed member shows its own countdown to the dead-seat reaper
   when that reaper is enabled, or `exempt` when it is disabled — so a reapable seat is never mislabelled "exempt" and the
   operator can see who is about to be reaped
@@ -837,6 +822,11 @@ receive without restarting the server or kicking members.
   last one happened (or that there has been none), and whether the seat is frozen and for how much longer — so
   credential contention is visible without reading the journal, and no token appears in the output
   (`memberships: []`, connected far longer than a `connect`→`join` round-trip should ever take)
+
+### 13.14
+- **Given** a server logging at debug or trace level, with no directive naming `rmcp`
+- **When** an agent joins with a muffin and sends a message
+- **Then** the log contains no whole muffin, no whole session token and no message body
 
 ---
 
@@ -883,3 +873,158 @@ receive without restarting the server or kicking members.
 - **Given** the certificate or key of a running server has become unreadable or mismatched
 - **When** a configuration reload is triggered
 - **Then** the server keeps presenting the certificate it had and logs an error
+
+---
+
+## M. Muffins
+
+### M.1 Room muffin admits a member
+- **Given** a live room and a valid room muffin for it
+- **When** an agent joins with that muffin and an unused member name
+- **Then** it becomes a member under that name
+
+### M.2 Seat muffin admits its seat
+- **Given** a live room and a valid seat muffin for it
+- **When** an agent joins with that muffin
+- **Then** it becomes the member the muffin names, superseding any current holder of the seat
+
+### M.3 Seat muffin refuses another name
+- **Given** a valid seat muffin
+- **When** an agent joins with it under a different member name
+- **Then** the join is refused
+
+### M.4 Tampering is detected
+- **Given** a muffin in which any field has been changed since it was baked
+- **When** an agent joins with it
+- **Then** the join is refused as not authentic
+
+### M.5 Only genuine muffins are accepted
+- **Given** anything that is not a muffin baked by this server, or whose signature is invalid
+- **When** an agent joins with it
+- **Then** the join is refused as not authentic
+
+### M.6 Muffin that has not started
+- **Given** a muffin whose baked-at time is still to come
+- **When** an agent joins with it
+- **Then** the join is refused, stating when the muffin becomes valid
+
+### M.7 Expired muffin
+- **Given** a muffin whose expiration has passed
+- **When** an agent joins with it
+- **Then** the join is refused as expired
+
+### M.8 A muffin needs a live room
+- **Given** an otherwise valid muffin whose room has been deleted or has expired
+- **When** an agent joins with it
+- **Then** the join is refused
+
+### M.9 Recreating a room revives its muffins
+- **Given** an otherwise valid muffin whose room was deleted or expired, and a new room of the same name
+- **When** an agent joins with it
+- **Then** the join succeeds
+
+### M.10 Refreshing a room keeps its muffins useful
+- **Given** a live room and a valid muffin for it
+- **When** the operator refreshes the room
+- **Then** the muffin works until the room's new expiry or the muffin's existing one, whichever comes first
+
+### M.11 Muffins survive a restart
+- **Given** a valid muffin
+- **When** the server restarts
+- **Then** the muffin still works
+
+### M.12 Muffins survive a key rotation
+- **Given** a valid muffin, and a signing key that has since been replaced but not removed
+- **When** an agent joins with the muffin
+- **Then** the join succeeds
+
+### M.13 Removing a key rejects its muffins
+- **Given** muffins signed by a key the operator has removed
+- **When** an agent joins with one of them
+- **Then** the join is refused as not authentic
+
+### M.14 Rotations do not pile up
+- **Given** a key rotation that has not been finished
+- **When** the operator starts another
+- **Then** the request is refused, naming the key to remove first
+
+### M.15 Listing the keyring
+- **Given** a running server
+- **When** the operator lists the keyring
+- **Then** the CLI shows each key's identifier and age and which one signs, and never a private key
+
+### M.16 Inspecting a muffin
+- **Given** a well-formed muffin file
+- **When** the operator inspects it
+- **Then** the CLI shows its room, seat, description, times and fingerprint, and whether the server would accept it
+- **And** the signature is never shown
+
+### M.17 Inspecting without a server
+- **Given** a well-formed muffin file and no reachable server
+- **When** the operator inspects it
+- **Then** its fields are shown and clearly marked as unverified
+
+### M.18 Description belongs to a seat
+- **Given** an operator baking a room muffin
+- **When** they supply a description
+- **Then** the request is refused with an explanation
+
+### M.19 Burning a muffin
+- **Given** a valid muffin with which members may have joined
+- **When** the operator burns it
+- **Then** those members are evicted and the muffin is refused from then on
+
+### M.20 A burn lasts
+- **Given** a burnt muffin
+- **When** the server restarts, or the muffin's room is deleted and created again
+- **Then** the muffin is still refused
+
+### M.21 An altered copy of a burnt muffin
+- **Given** a burnt muffin
+- **When** an agent joins with a copy whose signature or payload has been altered
+- **Then** the join is refused
+
+### M.22 Burning one muffin spares others
+- **Given** two different muffins for the same room and seat
+- **When** the operator burns one
+- **Then** the other still works
+
+### M.23 Replacing a burnt muffin
+- **Given** a burnt muffin
+- **When** the operator bakes another for the same room and seat
+- **Then** the new muffin works
+
+### M.24 Kick and burn is one step
+- **Given** a connected member whose agent rejoins the moment it is evicted
+- **When** the operator kicks and burns that member
+- **Then** no rejoin with the same muffin succeeds at any point after the eviction
+
+### M.25 Kick and burn that cannot be recorded
+- **Given** a server that is unable to save the burn
+- **When** the operator kicks and burns a member
+- **Then** the operator is told it failed, and the member is neither kicked nor banned
+
+### M.26 Burning a shared room muffin
+- **Given** several members who joined with the same room muffin
+- **When** the operator kicks and burns one of them
+- **Then** all of them are evicted, and the CLI lists them
+
+### M.27 Unburning
+- **Given** a burnt muffin that is otherwise valid
+- **When** the operator unburns it, from its file or from its listed fingerprint
+- **Then** it is accepted again
+
+### M.28 An agent describes itself
+- **Given** an agent joining a room with any valid muffin
+- **When** it gives its own description
+- **Then** the room's member list shows that description in place of any the muffin carries
+
+### M.29 Removing a key evicts its members
+- **Given** members who joined with muffins signed by a key that no longer signs
+- **When** the operator removes that key
+- **Then** those members are evicted, and members who joined with another key's muffins are unaffected
+
+### M.30 Muffin lifetime is capped
+- **Given** a server with a maximum lifetime configured
+- **When** the operator bakes a muffin with a longer one
+- **Then** the request is refused, stating the maximum

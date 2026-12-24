@@ -1,3 +1,5 @@
+pub mod muffin;
+
 /// Constant-time byte-slice equality. Resistant to timing side-channels.
 ///
 /// Returns `true` iff `a == b`. Runs in time proportional to `a.len()` regardless
@@ -54,6 +56,26 @@ pub fn format_duration_human(d: std::time::Duration) -> String {
         let s = if d == 1 { "day" } else { "days" };
         format!("{d} {s}")
     }
+}
+
+/// Format a Unix time in seconds as UTC, e.g. "2026-01-01 00:00:00 UTC".
+pub fn format_unix_utc(secs: u64) -> String {
+    let (days, rem) = (secs / 86400, secs % 86400);
+    // Civil date from a day count, by eras of 400 years starting on 1 March 0000.
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era * 400 + yoe + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
 }
 
 /// Derive a filesystem-safe filename from a room name.
@@ -169,6 +191,19 @@ mod tests {
             format_duration_human(Duration::from_secs(86400 * 3)),
             "3 days"
         );
+    }
+
+    #[test]
+    fn test_format_unix_utc() {
+        for (secs, expected) in [
+            (0, "1970-01-01 00:00:00 UTC"),
+            (951_782_399, "2000-02-28 23:59:59 UTC"),
+            (951_782_400, "2000-02-29 00:00:00 UTC"),
+            (1_767_225_600, "2026-01-01 00:00:00 UTC"),
+            (4_107_542_400, "2100-03-01 00:00:00 UTC"),
+        ] {
+            assert_eq!(format_unix_utc(secs), expected);
+        }
     }
 
     #[test]

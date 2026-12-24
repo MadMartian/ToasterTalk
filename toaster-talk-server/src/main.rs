@@ -8,7 +8,8 @@ use std::{
 use toaster_talk_server::{
     config::{CliArgs, Config},
     http_transport::map_session_401_to_404,
-    mgmt,
+    keyring::{self, Keyring},
+    log_filter, mgmt,
     rooms::RoomStore,
     server::ToasterServer,
     state::AppState,
@@ -23,8 +24,7 @@ use tracing_subscriber::EnvFilter;
 /// lifetime), otherwise the config's `log_level`. Used both at startup and on every
 /// reload so the rule stays identical.
 fn make_filter(cfg: &Config) -> EnvFilter {
-    EnvFilter::try_from_env("RUST_LOG")
-        .unwrap_or_else(|_| cfg.log_level.parse().unwrap_or_default())
+    log_filter::resolve(std::env::var("RUST_LOG").ok().as_deref(), &cfg.log_level)
 }
 
 /// Re-resolve config from disk and swap it into the live cell so running handlers,
@@ -34,7 +34,7 @@ fn make_filter(cfg: &Config) -> EnvFilter {
 /// reload (e.g. a malformed edit) is logged and the running config is left intact.
 ///
 /// Also re-reads `rooms.yaml` (the room store), so an operator's hand-edit — for
-/// example extending a room's or seat's `expires_at_secs` — takes effect without a
+/// example extending a room's `expires_at_secs` — takes effect without a
 /// restart. `store_path` itself stays fixed (restart-only); only its contents are
 /// re-read. A missing or corrupt file leaves the running store intact, exactly like
 /// a malformed config edit.
@@ -75,11 +75,11 @@ async fn apply_reload<H>(
         }
     }
 
-    match RoomStore::reload(startup.store_path.clone()) {
-        Ok(new_store) => {
-            *store.write().await = new_store;
-            info!("room store reloaded");
-        }
+    // Held exclusively from before the file is read: a change saved in between would
+    // otherwise be overwritten in memory by the older contents.
+    let reloaded = store.write().await.reload();
+    match reloaded {
+        Ok(()) => info!("room store reloaded"),
         Err(e) => {
             error!(error = %e, "room store reload failed — keeping previous store");
         }
@@ -205,6 +205,20 @@ async fn run(shutdown_signal: impl std::future::Future<Output = ()> + Send + 'st
         }
     };
 
+    // ── Keyring ───────────────────────────────────────────────────────────────
+    let keyring = match Keyring::load(
+        keyring::path_beside(&startup.store_path),
+        startup.master_secret.clone(),
+    )
+    .await
+    {
+        Ok(k) => Arc::new(k),
+        Err(e) => {
+            error!(error = %e, "failed to load keyring");
+            std::process::exit(1);
+        }
+    };
+
     // ── TLS certificate ───────────────────────────────────────────────────────
     // Loaded before anything listens: an unusable pair is fatal, never a reason
     // to serve plaintext.
@@ -256,13 +270,19 @@ async fn run(shutdown_signal: impl std::future::Future<Output = ()> + Send + 'st
     }
 
     // ── TTL sweeper ───────────────────────────────────────────────────────────
-    let sweeper_handle = tokio::spawn(ttl::run_sweeper(app.clone(), store.clone(), live.clone()));
+    let sweeper_handle = tokio::spawn(ttl::run_sweeper(
+        app.clone(),
+        store.clone(),
+        keyring.clone(),
+        live.clone(),
+    ));
 
     // ── Management socket/pipe ────────────────────────────────────────────────
     let mgmt_handle = tokio::spawn(mgmt::run_mgmt_listener(
         startup.mgmt_socket.clone(),
         store.clone(),
         app.clone(),
+        keyring.clone(),
         live.clone(),
         reload_tx,
     ));
@@ -285,12 +305,14 @@ async fn run(shutdown_signal: impl std::future::Future<Output = ()> + Send + 'st
         };
         let handler_config = live.clone();
         let handler_store = store.clone();
+        let handler_keyring = keyring.clone();
         let handler_app = app.clone();
         StreamableHttpService::new(
             move || {
                 Ok(ToasterServer::with_live_config(
                     handler_app.clone(),
                     handler_store.clone(),
+                    handler_keyring.clone(),
                     handler_config.clone(),
                 ))
             },
@@ -308,6 +330,7 @@ async fn run(shutdown_signal: impl std::future::Future<Output = ()> + Send + 'st
         use tokio_util::sync::CancellationToken;
         let handler_config = live.clone();
         let handler_store = store.clone();
+        let handler_keyring = keyring.clone();
         let handler_app = app.clone();
         let sse_config = SseServerConfig {
             bind: bind_addr.parse().unwrap_or_else(|_| {
@@ -324,6 +347,7 @@ async fn run(shutdown_signal: impl std::future::Future<Output = ()> + Send + 'st
             ToasterServer::with_live_config(
                 handler_app.clone(),
                 handler_store.clone(),
+                handler_keyring.clone(),
                 handler_config.clone(),
             )
         });

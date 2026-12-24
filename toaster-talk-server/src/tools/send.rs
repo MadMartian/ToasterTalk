@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     error::Error,
     host_cap,
-    rooms::{RoomStore, RoomToken},
+    rooms::{RoomName, RoomStore},
     state::{
         Inbox, MemberName, PushOutcome, QueuedMessage, ReplyWaitGuard, SessionToken, SharedAppState,
     },
@@ -109,22 +109,15 @@ pub async fn handle_send(
     let expires_at = now + Duration::from_secs(effective_ttl_secs);
     let message_id = Uuid::new_v4();
 
-    // Resolve the room name to its token (rubric 2.6: an unknown room name is a
-    // descriptive RoomNotFound, not a member-lookup failure).
-    let room_token: RoomToken = {
-        let store_read = store.read().await;
-        store_read
-            .get_by_name(&room_name)
-            .map(|r| r.token.clone())
-            .ok_or_else(|| Error::RoomNotFound(room_name.clone()))?
-    };
+    // Rubric 2.6: an unknown room name is a descriptive RoomNotFound, not a
+    // member-lookup failure.
+    let room = store.read().await.require(&room_name)?;
 
     // Resolve sender + recipient under a brief write lock; release before async I/O.
     let (sender_name, recipient_inbox, sender_inbox, last_seen_str) = {
         let mut app_write = app.write().await;
 
-        let (sender_name, room_state) =
-            app_write.room_membership_mut(&session_token, room_token.as_str(), &room_name)?;
+        let (sender_name, room_state) = app_write.room_membership_mut(&session_token, &room)?;
 
         // Verify recipient is in the same room (rubric 2.5).
         let recipient = room_state
@@ -177,7 +170,7 @@ pub async fn handle_send(
             QueuedMessage {
                 id: message_id,
                 from: sender_name.clone(),
-                room: room_token.clone(),
+                room: room.clone(),
                 body: message,
                 enqueued_at: now,
                 expires_at,
@@ -240,8 +233,7 @@ pub async fn handle_send(
             reply_timeout_secs,
             &to,
             &sender_name,
-            room_token.clone(),
-            room_name.clone(),
+            room.clone(),
             config.max_receive_batch,
         )
         .await?
@@ -255,9 +247,7 @@ pub async fn handle_send(
     // completes (same rationale as receive). Fire-and-forget does not park, so its
     // start-of-call stamp already suffices.
     if effective_await_secs.is_some() {
-        app.write()
-            .await
-            .touch_membership(&session_token, room_token.as_str());
+        app.write().await.touch_membership(&session_token, &room);
     }
 
     // A preempted reply-wait is neither a delivery nor a real timeout — surface it
@@ -321,7 +311,7 @@ struct ReplyWait {
     preempted: bool,
 }
 
-/// Block on the sender's own inbox until a reply *from `room_token`* arrives or
+/// Block on the sender's own inbox until a reply *from `room`* arrives or
 /// the timeout elapses.
 ///
 /// Routes the wait through [`park_on_inbox`] — the same single preemptible slot used
@@ -344,8 +334,7 @@ async fn wait_for_messages(
     timeout_secs: u64,
     peer: &str,
     member_name: &MemberName,
-    room_token: RoomToken,
-    room_name: String,
+    room: RoomName,
     max_batch: usize,
 ) -> Result<ReplyWait, Error> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
@@ -355,7 +344,7 @@ async fn wait_for_messages(
     // (MT-3). Dropped on every exit path, including cancellation.
     let _reply_guard = ReplyWaitGuard::new(recipient_inbox.clone());
     let outcome = tokio::select! {
-        outcome = park_on_inbox(inbox, deadline, member_name, max_batch, move |rt| rt == &room_token) => outcome?,
+        outcome = park_on_inbox(inbox, deadline, member_name, max_batch, move |r| r == &room) => outcome?,
         _ = recipient_inbox.closed() => {
             warn!(peer = %peer, "send-with-reply aborted — recipient evicted before replying");
             return Err(Error::RecipientEvicted(peer.to_string()));
@@ -373,9 +362,8 @@ async fn wait_for_messages(
         .into_iter()
         .map(|m| {
             // The reply-wait's mandatory filter guarantees every returned message is
-            // tagged with `room_token` — the room this `send` targeted — so its
-            // display name is already known, no extra store lookup needed.
-            let msg = InboxMessage::from_queued(m, room_name.clone());
+            // tagged with the room this `send` targeted.
+            let msg = InboxMessage::from(m);
             debug!(message_id = %msg.id, from = %msg.from, age = %msg.age, "reply received");
             msg
         })
@@ -394,8 +382,8 @@ mod tests {
     use crate::{
         rooms::RoomStore,
         state::AppState,
-        test_support::{test_config, TEST_MASTER_SECRET},
-        tools::{connect::handle_connect, join::handle_join_room_token},
+        test_support::{join_as, room_muffin, test_config},
+        tools::connect::handle_connect,
     };
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -411,26 +399,17 @@ mod tests {
     ) {
         let store_path = dir.path().join("rooms.yaml");
         let mut store = RoomStore::load(store_path).unwrap();
-        let room = store
-            .create("testroom".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
+        let room = store.create("testroom".into(), 30, 50).await.unwrap();
         let store = Arc::new(RwLock::new(store));
         let app = AppState::new();
 
-        let room_token = room.token.to_string();
+        let muffin = room_muffin(&room.name).await;
         let alice = handle_connect(&app, None).await.unwrap().session_token;
-        handle_join_room_token(
-            &app,
-            &store,
-            alice.clone(),
-            room_token.clone(),
-            "alice".into(),
-        )
-        .await
-        .unwrap();
+        join_as(&app, &store, alice.clone(), muffin.clone(), "alice".into())
+            .await
+            .unwrap();
         let bob = handle_connect(&app, None).await.unwrap().session_token;
-        handle_join_room_token(&app, &store, bob.clone(), room_token, "bob".into())
+        join_as(&app, &store, bob.clone(), muffin, "bob".into())
             .await
             .unwrap();
         (app, store, alice, bob)
@@ -553,7 +532,7 @@ mod tests {
         store
             .write()
             .await
-            .create("other-room".into(), 30, 50, TEST_MASTER_SECRET)
+            .create("other-room".into(), 30, 50)
             .await
             .unwrap();
 
@@ -892,18 +871,9 @@ mod tests {
 
         // Evict bob — this closes bob's inbox, which alice is watching.
         {
-            let token = app
-                .read()
-                .await
-                .rooms
-                .keys()
-                .next()
-                .unwrap()
-                .as_str()
-                .to_string();
             app.write()
                 .await
-                .evict_member(&token, "room", &mn("bob"), "kicked")
+                .evict_member("testroom", &mn("bob"), "kicked")
                 .await;
         }
 
@@ -927,33 +897,24 @@ mod tests {
         let (app, store, alice, _bob) = connect_two(&dir).await;
 
         // alice also joins a second room.
-        let other_room_token = {
+        let other_muffin = {
             let mut s = store.write().await;
-            s.create("other-room".into(), 30, 50, TEST_MASTER_SECRET)
-                .await
-                .unwrap()
-                .token
-                .to_string()
+            s.create("other-room".into(), 30, 50).await.unwrap();
+            room_muffin("other-room").await
         };
-        handle_join_room_token(
+        join_as(
             &app,
             &store,
             alice.clone(),
-            other_room_token.clone(),
+            other_muffin.clone(),
             "alice2".into(),
         )
         .await
         .unwrap();
         let carol = handle_connect(&app, None).await.unwrap().session_token;
-        handle_join_room_token(
-            &app,
-            &store,
-            carol.clone(),
-            other_room_token,
-            "carol".into(),
-        )
-        .await
-        .unwrap();
+        join_as(&app, &store, carol.clone(), other_muffin, "carol".into())
+            .await
+            .unwrap();
 
         // alice sends to bob (in testroom) awaiting a reply, on a short window.
         let app2 = app.clone();

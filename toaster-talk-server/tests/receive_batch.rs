@@ -92,7 +92,7 @@ async fn test_receive_round_trip_drains_backlog_in_capped_batches() {
     let room = common::create_room(&store, "room1").await;
     let alice = common::join(&app, &store, &room, "alice").await;
     let bob = common::join(&app, &store, &room, "bob").await;
-    let server = ToasterServer::new(app, store, config);
+    let server = ToasterServer::new(app, store, common::keyring().await, config);
 
     for i in 0..7 {
         send(&server, &bob, "alice", &format!("m{i}"), None).await;
@@ -136,7 +136,7 @@ async fn test_send_with_reply_reports_remaining_past_cap() {
     let room = common::create_room(&store, "room1").await;
     let alice = common::join(&app, &store, &room, "alice").await;
     let bob = common::join(&app, &store, &room, "bob").await;
-    let server = ToasterServer::new(app, store, config);
+    let server = ToasterServer::new(app, store, common::keyring().await, config);
 
     for body in ["r0", "r1", "r2"] {
         send(&server, &bob, "alice", body, None).await;

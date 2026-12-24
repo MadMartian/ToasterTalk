@@ -1,13 +1,22 @@
 //! Shared helpers for integration test crates.
 #![allow(dead_code)]
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tempfile::TempDir;
+use toaster_talk_common::muffin::Payload;
 use toaster_talk_server::{
     config::{Config, MasterSecret},
+    error::Error,
+    keyring::Keyring,
     rooms::RoomStore,
-    state::{AppState, SharedAppState},
-    tools::{connect::handle_connect, join::handle_join_room_token},
+    state::{AppState, SeatFlapPolicy, SessionToken, SharedAppState},
+    tools::{
+        connect::handle_connect,
+        join::{handle_join, JoinRequest, JoinResult},
+    },
 };
 use tokio::sync::RwLock;
 
@@ -54,38 +63,88 @@ pub fn make_store(dir: &TempDir) -> Arc<RwLock<RoomStore>> {
     ))
 }
 
+/// Create a room and return a room muffin for it.
 pub async fn create_room(store: &Arc<RwLock<RoomStore>>, name: &str) -> String {
+    let mut store = store.write().await;
     store
-        .write()
+        .create(name.into(), TEST_DEFAULT_ROOM_TTL_DAYS, TEST_MAX_ROOMS)
         .await
-        .create(
-            name.into(),
-            TEST_DEFAULT_ROOM_TTL_DAYS,
-            TEST_MAX_ROOMS,
-            TEST_MASTER_SECRET,
-        )
-        .await
-        .unwrap()
-        .token
-        .to_string()
+        .unwrap();
+    room_muffin(name).await
 }
 
-/// Connect (mint a fresh, roomless session) and then join `room_token` as
-/// `member` — the two-step flow every room membership goes through. Kept under
-/// the historical name `join` since nearly every integration test uses it purely
-/// as "get me a session in this room."
+/// A muffin from the shared keyring that starts now and never expires.
+pub async fn room_muffin(room: &str) -> String {
+    muffin(room, None).await
+}
+
+/// As [`room_muffin`], for one seat.
+pub async fn seat_muffin(room: &str, seat: &str) -> String {
+    muffin(room, Some(seat)).await
+}
+
+async fn muffin(room: &str, seat: Option<&str>) -> String {
+    let keyring = keyring().await;
+    let payload = Payload {
+        key_id: 0,
+        baked_at_ms: keyring.next_bake_time().await.unwrap(),
+        expires_at_ms: None,
+        room: room.into(),
+        seat: seat.map(Into::into),
+        description: None,
+    };
+    keyring.sign(payload).unwrap().to_text()
+}
+
+/// Join with a muffin from the shared keyring, under the default flap policy.
+pub async fn join_as(
+    app: &SharedAppState,
+    store: &Arc<RwLock<RoomStore>>,
+    session_token: SessionToken,
+    muffin: String,
+    member_name: String,
+) -> Result<JoinResult, Error> {
+    let request = JoinRequest {
+        session_token,
+        muffin,
+        member_name: Some(member_name),
+        description: None,
+    };
+    let policy = SeatFlapPolicy::default();
+    handle_join(app, store, &*keyring().await, policy, request).await
+}
+
+/// The keyring every test in this process shares unless it needs its own. Its file
+/// is gone once loaded: use [`make_keyring`] for a test that restarts or rotates.
+pub async fn keyring() -> Arc<Keyring> {
+    static SHARED: tokio::sync::OnceCell<Arc<Keyring>> = tokio::sync::OnceCell::const_new();
+    SHARED
+        .get_or_init(|| async { make_keyring(&TempDir::new().unwrap()).await })
+        .await
+        .clone()
+}
+
+/// Load the keyring in `dir`, creating it on the first call.
+pub async fn make_keyring(dir: &TempDir) -> Arc<Keyring> {
+    let path = dir.path().join("keyring.yaml");
+    let secret = MasterSecret::new(TEST_MASTER_SECRET);
+    Arc::new(Keyring::load(path, secret).await.unwrap())
+}
+
+/// Connect (mint a fresh, roomless session) and then join with `muffin` as
+/// `member` — the two-step flow every room membership goes through.
 pub async fn join(
     app: &SharedAppState,
     store: &Arc<RwLock<RoomStore>>,
-    room_token: &str,
+    muffin: &str,
     member: &str,
-) -> toaster_talk_server::state::SessionToken {
+) -> SessionToken {
     let session_token = handle_connect(app, None).await.unwrap().session_token;
-    handle_join_room_token(
+    join_as(
         app,
         store,
         session_token.clone(),
-        room_token.to_string(),
+        muffin.to_string(),
         member.to_string(),
     )
     .await
@@ -168,6 +227,16 @@ pub async fn spawn_mgmt(
     store: &Arc<RwLock<RoomStore>>,
     app: &SharedAppState,
 ) {
+    spawn_mgmt_with_keyring(socket_path, store, app, keyring().await).await;
+}
+
+/// As [`spawn_mgmt`], with the test's own keyring.
+pub async fn spawn_mgmt_with_keyring(
+    socket_path: &std::path::Path,
+    store: &Arc<RwLock<RoomStore>>,
+    app: &SharedAppState,
+    keyring: Arc<Keyring>,
+) {
     let (reload_tx, mut reload_rx) =
         tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
     tokio::spawn(async move {
@@ -175,7 +244,7 @@ pub async fn spawn_mgmt(
             let _ = ack.send(());
         }
     });
-    spawn_mgmt_with_reload(socket_path, store, app, reload_tx).await;
+    spawn_mgmt_with(socket_path, store, app, keyring, reload_tx).await;
 }
 
 /// Spawn the management listener with test defaults and wait for it to bind,
@@ -187,14 +256,59 @@ pub async fn spawn_mgmt_with_reload(
     app: &SharedAppState,
     reload_tx: toaster_talk_server::mgmt::ReloadSender,
 ) {
+    spawn_mgmt_with(socket_path, store, app, keyring().await, reload_tx).await;
+}
+
+async fn spawn_mgmt_with(
+    socket_path: &std::path::Path,
+    store: &Arc<RwLock<RoomStore>>,
+    app: &SharedAppState,
+    keyring: Arc<Keyring>,
+    reload_tx: toaster_talk_server::mgmt::ReloadSender,
+) {
     use arc_swap::ArcSwap;
     use toaster_talk_server::mgmt::run_mgmt_listener;
     tokio::spawn(run_mgmt_listener(
         socket_path.to_path_buf(),
         store.clone(),
         app.clone(),
+        keyring,
         Arc::new(ArcSwap::from_pointee(test_config())),
         reload_tx,
     ));
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+}
+
+/// The CLI binary, which must already be built (`cargo build --workspace`).
+pub fn cli_bin() -> PathBuf {
+    // CARGO_MANIFEST_DIR is .../toaster-talk-server; the CLI binary sits in the
+    // workspace-level target directory. Pick the profile subdirectory matching how
+    // these tests were built so `cargo test --release` (the project build pipeline)
+    // spawns the freshly-built release CLI, not a stale debug one.
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bin_name = if cfg!(windows) {
+        "toaster-talk-cli.exe"
+    } else {
+        "toaster-talk-cli"
+    };
+    manifest
+        .parent()
+        .unwrap()
+        .join(format!("target/{profile}"))
+        .join(bin_name)
+}
+
+pub async fn run_cli(socket: &Path, muffin_dir: &Path, args: &[&str]) -> std::process::Output {
+    tokio::process::Command::new(cli_bin())
+        .args(["--socket", socket.to_str().unwrap()])
+        .args(["--muffin-dir", muffin_dir.to_str().unwrap()])
+        .args(args)
+        .output()
+        .await
+        .expect("failed to spawn toaster-talk-cli — run `cargo build --workspace` first")
 }

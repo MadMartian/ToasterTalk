@@ -1,3 +1,5 @@
+mod muffins;
+
 use clap::{Parser, Subcommand};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -5,9 +7,9 @@ use std::path::{Path, PathBuf};
 /// running toaster-talk-server over its management transport (a Unix domain
 /// socket on Unix, a named pipe on Windows).
 ///
-/// Token files are written and deleted locally by this binary; the server
+/// Muffin files are written and read locally by this binary; the server
 /// never touches the operator's filesystem.
-use toaster_talk_common::{parse_quoted_line, sanitize_filename};
+use toaster_talk_common::{muffin::Fingerprint, parse_quoted_line};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::ClientOptions;
@@ -23,9 +25,9 @@ struct Cli {
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
 
-    /// Directory where token files are stored (default: ~/.toaster-talk/tokens)
+    /// Directory where muffin files are written (default: ~/.toaster-talk/muffins)
     #[arg(long, global = true)]
-    token_dir: Option<PathBuf>,
+    muffin_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -33,7 +35,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Create one or more rooms and write a token file locally for each
+    /// Create one or more rooms, and bake a room muffin for each
     Addrm {
         /// Human-readable room name(s) (e.g. "qa-review") — one or more
         #[arg(required = true, num_args = 1..)]
@@ -41,23 +43,22 @@ enum Command {
         /// Room TTL in days, applied to every room (default: server default)
         #[arg(long)]
         ttl: Option<u64>,
-        /// Token filename without extension (default: derived from name);
+        /// Muffin filename without extension (default: derived from name);
         /// only valid when creating a single room
         #[arg(long)]
         file: Option<String>,
         /// Overwrite any named room that already exists without asking. An
-        /// overwritten room keeps its room token but loses all of its seats,
-        /// gets a fresh expiry, and has its connected members evicted. Without
-        /// this flag an existing room is refused: interactively you are asked
+        /// overwritten room gets a fresh expiry and has its connected members
+        /// evicted. Muffins already baked for it keep working. Without this flag an existing room is refused: interactively you are asked
         /// to confirm each one; non-interactively the command fails.
         #[arg(short = 'f', long)]
         force: bool,
     },
-    /// Refresh one or more room tokens, and every seat token in each room
+    /// Refresh one or more rooms
     ///
-    /// Extends the expiry to what a room created now would get by default. Tokens,
-    /// token files and connected members are unaffected, and an expiry that is
-    /// already later is kept.
+    /// Extends the expiry to what a room created now would get by default; an expiry
+    /// that is already later is kept. Connected members are unaffected. Each muffin
+    /// then works until the room's new expiry or its own, whichever comes first.
     Refrm {
         /// Room name(s) to refresh — one or more
         #[arg(required = true, num_args = 1..)]
@@ -77,7 +78,13 @@ enum Command {
         name: String,
     },
     /// Kick one or more named members from a room (does not delete the room)
+    ///
+    /// A kicked member can join again with the same muffin, unless you add `--burn`.
     Kckm {
+        /// Also burn the muffin each member joined with, in one step. This evicts
+        /// everyone who used it: for a room muffin, that may be the whole room
+        #[arg(long)]
+        burn: bool,
         /// Room name
         name: String,
         /// Member name(s) to kick — one or more
@@ -90,7 +97,19 @@ enum Command {
         #[arg(required = true, num_args = 1..)]
         names: Vec<String>,
     },
-    /// Create seat tokens (member credentials) for one or more members of a room
+    /// Bake another room muffin for an existing room
+    ///
+    /// A room muffin admits any member name. `addrm` already bakes one per room.
+    Bake {
+        /// Room name
+        name: String,
+        #[command(flatten)]
+        recipe: muffins::RecipeArgs,
+        /// Muffin filename without extension (default: derived from the room name)
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Bake a seat muffin for one or more members of a room
     #[command(name = "addmb")]
     AddMember {
         /// Room name the seats belong to
@@ -98,40 +117,62 @@ enum Command {
         /// Member name(s) to authorise (1–40 chars, [a-zA-Z0-9_-]) — one or more
         #[arg(required = true, num_args = 1..)]
         members: Vec<String>,
-        /// Seat TTL in days, applied to every member; 0 or omit to inherit room lifetime
-        #[arg(long)]
-        ttl: Option<u64>,
-        /// Token filename hint without extension, written under tokens/user/<room>/
+        #[command(flatten)]
+        recipe: muffins::RecipeArgs,
+        /// Muffin filename without extension, written under muffins/user/<room>/
         /// (default: the member name); only valid when adding a single member
         #[arg(long)]
         file: Option<String>,
     },
-    /// Refresh the seat tokens of one or more members of a room
+    /// Show what a muffin file says, and whether the server would accept it
     ///
-    /// Extends each seat to its room's expiry, the default for a new seat. The room
-    /// itself is not extended: use `refrm` to refresh a room and all of its seats.
-    #[command(name = "refmb")]
-    RefreshMember {
-        /// Room name the seats belong to
-        name: String,
-        /// Member name(s) whose seat to refresh — one or more
-        #[arg(required = true, num_args = 1..)]
-        members: Vec<String>,
+    /// Without a reachable server the fields are shown marked as unverified. The
+    /// signature is never shown.
+    Inspect {
+        /// Muffin file
+        file: PathBuf,
     },
-    /// Delete seat tokens (evicts each member if connected)
-    #[command(name = "delmb")]
-    DeleteMember {
-        /// Room name
-        name: String,
-        /// Member name(s) whose seat to delete — one or more
+    /// Burn one or more muffins: ban each and evict everyone who joined with it
+    ///
+    /// Only the muffin itself is banned. Someone who holds another valid one can join
+    /// with that, and a replacement baked for the same seat works.
+    Burn {
+        /// Muffin file(s) — one or more
         #[arg(required = true, num_args = 1..)]
-        members: Vec<String>,
+        files: Vec<PathBuf>,
     },
-    /// List all seat tokens for a room
-    #[command(name = "lsmb")]
-    ListMembers {
-        /// Room name to inspect
-        name: String,
+    /// Lift the burn on one or more muffins
+    Unburn {
+        /// Muffin file(s)
+        #[arg(required_unless_present = "ids", conflicts_with = "ids")]
+        files: Vec<PathBuf>,
+        /// Fingerprint(s), as `lsburnt` shows them, in place of files
+        #[arg(long = "id", value_name = "FINGERPRINT", num_args = 1..)]
+        ids: Vec<Fingerprint>,
+    },
+    /// List burnt muffins
+    #[command(name = "lsburnt")]
+    ListBurnt {
+        /// Only those for this room, whether or not it still exists
+        room: Option<String>,
+    },
+    /// List the keys whose muffins the server accepts, and which one signs
+    #[command(name = "lskey")]
+    ListKeys,
+    /// Start a key rotation: add a key, which signs every muffin from now on
+    ///
+    /// Existing muffins keep working until `delkey` removes the key that signed them.
+    /// Refused while an earlier rotation is unfinished.
+    #[command(name = "addkey")]
+    AddKey,
+    /// End a key rotation: remove a key, so that no muffin it signed is accepted
+    ///
+    /// Members who joined with one of its muffins are evicted. Refused for the key
+    /// that signs.
+    #[command(name = "delkey")]
+    DeleteKey {
+        /// Key identifier, as `lskey` shows it
+        id: u8,
     },
     /// Dump a read-only YAML snapshot of the server's live in-memory state
     /// (rooms, members, inboxes, sessions) for diagnosing stuck deliveries.
@@ -148,7 +189,7 @@ async fn main() {
     let cli = Cli::parse();
 
     let socket_path = cli.socket.unwrap_or_else(default_socket);
-    let token_dir = cli.token_dir.unwrap_or_else(default_token_dir);
+    let muffin_dir = cli.muffin_dir.unwrap_or_else(default_muffin_dir);
 
     match &cli.command {
         Command::Addrm {
@@ -160,7 +201,7 @@ async fn main() {
             require_single_for_file(file.as_deref(), names.len());
             run_addrm(
                 &socket_path,
-                &token_dir,
+                &muffin_dir,
                 names,
                 *ttl,
                 file.as_deref(),
@@ -193,7 +234,22 @@ async fn main() {
                 Err(e) => fatal(e),
             }
         }
-        Command::Kckm { name, members } => {
+        Command::Kckm {
+            burn: true,
+            name,
+            members,
+        } => {
+            let req = batch_request("KCKM_BURN", &[name], members);
+            match send_request(&socket_path, &req).await {
+                Ok(response) => muffins::handle_kckm_burn_response(&response),
+                Err(e) => fatal(e),
+            }
+        }
+        Command::Kckm {
+            burn: false,
+            name,
+            members,
+        } => {
             let mut req = format!("KCKM \"{name}\"");
             for member in members {
                 req.push_str(&format!(" \"{member}\""));
@@ -210,40 +266,52 @@ async fn main() {
                 Err(e) => fatal(e),
             }
         }
+        Command::Bake { name, recipe, file } => {
+            let req = format!("BAKE \"{name}\"{}", recipe.to_request());
+            match send_request(&socket_path, &req).await {
+                Ok(response) => {
+                    muffins::handle_baked_response(&response, file.as_deref(), &muffin_dir)
+                }
+                Err(e) => fatal(e),
+            }
+        }
         Command::AddMember {
             name,
             members,
-            ttl,
+            recipe,
             file,
         } => {
             require_single_for_file(file.as_deref(), members.len());
             let mut req = batch_request("ADDMB", &[name], members);
-            if let Some(t) = ttl {
-                req.push_str(&format!(" TTL {t}"));
-            }
+            req.push_str(&recipe.to_request());
             match send_request(&socket_path, &req).await {
-                Ok(response) => handle_addmb_response(&response, file.as_deref(), &token_dir),
+                Ok(response) => {
+                    muffins::handle_baked_response(&response, file.as_deref(), &muffin_dir)
+                }
                 Err(e) => fatal(e),
             }
         }
-        Command::RefreshMember { name, members } => {
-            let req = batch_request("REFMB", &[name], members);
+        Command::Inspect { file } => muffins::run_inspect(&socket_path, file).await,
+        Command::Burn { files } => muffins::run_burn(&socket_path, files).await,
+        Command::Unburn { files, ids } => muffins::run_unburn(&socket_path, files, ids).await,
+        Command::ListBurnt { room } => {
+            let req = batch_request("LSBURNT", &[], room.as_slice());
             match send_request(&socket_path, &req).await {
-                Ok(response) => handle_refresh_response(&response),
+                Ok(response) => muffins::handle_lsburnt_response(&response),
                 Err(e) => fatal(e),
             }
         }
-        Command::DeleteMember { name, members } => {
-            let req = batch_request("DELMB", &[name], members);
-            match send_request(&socket_path, &req).await {
-                Ok(response) => handle_delmb_response(&response),
-                Err(e) => fatal(e),
-            }
-        }
-        Command::ListMembers { name } => {
-            let req = format!("LSMB \"{name}\"");
-            match send_request(&socket_path, &req).await {
-                Ok(response) => handle_lsmb_response(&response),
+        Command::ListKeys => match send_request(&socket_path, "LSKEY").await {
+            Ok(response) => muffins::handle_lskey_response(&response),
+            Err(e) => fatal(e),
+        },
+        Command::AddKey => match send_request(&socket_path, "ADDKEY").await {
+            Ok(response) => muffins::handle_addkey_response(&response),
+            Err(e) => fatal(e),
+        },
+        Command::DeleteKey { id } => {
+            match send_request(&socket_path, &format!("DELKEY {id}")).await {
+                Ok(response) => muffins::handle_delkey_response(&response),
                 Err(e) => fatal(e),
             }
         }
@@ -267,10 +335,10 @@ fn batch_request(command: &str, lead: &[&String], items: &[String]) -> String {
     req
 }
 
-/// `--file` names one token file, so it cannot be applied to several items.
+/// `--file` names one muffin file, so it cannot be applied to several items.
 fn require_single_for_file(file: Option<&str>, count: usize) {
     if file.is_some() && count > 1 {
-        eprintln!("error: --file names a single token file and cannot be used with {count} names");
+        eprintln!("error: --file names a single muffin file and cannot be used with {count} names");
         std::process::exit(2);
     }
 }
@@ -290,6 +358,14 @@ fn split_batch_response(response: &str) -> (Vec<&str>, bool) {
         }
     }
     (ok_lines, failed)
+}
+
+/// The value of the first `<tag><value>` field, or `?` when there is none.
+fn tagged<'a>(fields: &'a [String], tag: &str) -> &'a str {
+    fields
+        .iter()
+        .find_map(|f| f.strip_prefix(tag))
+        .unwrap_or("?")
 }
 
 fn exit_if_failed(failed: bool) {
@@ -313,10 +389,10 @@ fn default_socket() -> PathBuf {
     PathBuf::from(r"\\.\pipe\toaster-talk")
 }
 
-fn default_token_dir() -> PathBuf {
+fn default_muffin_dir() -> PathBuf {
     std::env::home_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join(".toaster-talk/tokens")
+        .join(".toaster-talk/muffins")
 }
 
 fn fatal(msg: String) -> ! {
@@ -412,7 +488,7 @@ async fn send_request(socket_path: &Path, request: &str) -> Result<String, Strin
 /// command exits non-zero because that room was not (re)created.
 async fn run_addrm(
     socket_path: &Path,
-    token_dir: &Path,
+    muffin_dir: &Path,
     names: &[String],
     ttl: Option<u64>,
     file_hint: Option<&str>,
@@ -423,14 +499,14 @@ async fn run_addrm(
         Ok(r) => r,
         Err(e) => fatal(e),
     };
-    let (mut failed, existing) = handle_addrm_response(&response, file_hint, token_dir);
+    let (mut failed, existing) = handle_addrm_response(&response, file_hint, muffin_dir);
 
     let interactive = std::io::stdin().is_terminal();
     for name in existing {
         if !interactive {
             eprintln!(
                 "error: room '{name}' already exists; not overwritten \
-                 (re-run with --force to overwrite it, which drops all its seats)"
+                 (re-run with --force to overwrite it, which evicts its members)"
             );
             failed = true;
             continue;
@@ -442,7 +518,7 @@ async fn run_addrm(
         }
         let req = addrm_request("ADDRM_FORCE", std::slice::from_ref(&name), ttl);
         match send_request(socket_path, &req).await {
-            Ok(r) => failed |= handle_addrm_response(&r, file_hint, token_dir).0,
+            Ok(r) => failed |= handle_addrm_response(&r, file_hint, muffin_dir).0,
             Err(e) => fatal(e),
         }
     }
@@ -460,7 +536,7 @@ fn addrm_request(verb: &str, names: &[String], ttl: Option<u64>) -> String {
 /// Ask on the terminal whether to overwrite an existing room. Default is No:
 /// anything but `y`/`yes` (including EOF or a read error) declines.
 fn confirm_overwrite(name: &str) -> bool {
-    eprint!("Room '{name}' exists; overwrite (drops all seats, evicts its members)? [y/N] ");
+    eprint!("Room '{name}' exists; overwrite (resets its expiry, evicts its members)? [y/N] ");
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
     match std::io::stdin().read_line(&mut answer) {
@@ -478,13 +554,13 @@ fn room_exists_name(msg: &str) -> Option<String> {
 }
 
 /// Print the outcome of each `ADDRM`/`ADDRM_FORCE` response line, writing a
-/// token file per created room. Returns whether any line was a failure other
+/// muffin file per created room. Returns whether any line was a failure other
 /// than "room exists", and the names the server refused as already existing
 /// (left for the caller to confirm or refuse).
 fn handle_addrm_response(
     response: &str,
     file_hint: Option<&str>,
-    token_dir: &Path,
+    muffin_dir: &Path,
 ) -> (bool, Vec<String>) {
     let mut failed = false;
     let mut existing = Vec::new();
@@ -500,25 +576,23 @@ fn handle_addrm_response(
             continue;
         }
         let msg = line.strip_prefix('+').unwrap_or(line);
-        // ROOM_CREATED "<name>" <token> <expires_unix> [replaced evicted:<n>]
+        // ROOM_CREATED "<name>" <muffin> <expires_unix> [replaced evicted:<n>]
         let fields = parse_quoted_line(msg);
-        if fields.first().map(|s| s.as_str()) == Some("ROOM_CREATED") && fields.len() >= 3 {
-            let name = &fields[1];
-            let token = &fields[2];
-            let expires = fields.get(3).map(|s| s.as_str()).unwrap_or("?");
-            let (tok_path, reused) = write_token_file(name, token, file_hint, token_dir);
+        if fields.first().map(|s| s.as_str()) == Some("ROOM_CREATED") && fields.len() >= 4 {
             if fields.get(4).map(|s| s.as_str()) == Some("replaced") {
-                let evicted = fields
-                    .get(5)
-                    .and_then(|s| s.strip_prefix("evicted:"))
-                    .unwrap_or("?");
-                println!("Room overwritten: all seats dropped, {evicted} member(s) evicted.");
+                println!(
+                    "Room overwritten: {} member(s) evicted.",
+                    tagged(&fields, "evicted:")
+                );
             } else {
                 println!("Room created.");
             }
-            println!("  Name:       {name}");
-            println!("  Token file: {}{}", tok_path.display(), reuse_note(reused));
-            println!("  Expires:    {}", format_unix_ts(expires));
+            println!("  Name:        {}", fields[1]);
+            println!("  Expires:     {}", format_unix_ts(&fields[3]));
+            if let Err(e) = muffins::save_baked(&fields[2], file_hint, muffin_dir) {
+                eprintln!("error: {e}");
+                failed = true;
+            }
         } else {
             println!("{msg}");
         }
@@ -526,60 +600,20 @@ fn handle_addrm_response(
     (failed, existing)
 }
 
-/// Suffix for a printed token path when an identical file was already there.
-fn reuse_note(reused: bool) -> &'static str {
-    if reused {
-        " (unchanged: identical file already present)"
-    } else {
-        ""
-    }
-}
-
-/// Write a 2-line room token file under `token_dir` with mode 0600. Returns the path.
-/// The flag is `true` when an identical file already existed and none was written.
-fn write_token_file(
-    name: &str,
-    token: &str,
-    file_hint: Option<&str>,
-    token_dir: &Path,
-) -> (PathBuf, bool) {
-    let base = sanitize_filename(file_hint.unwrap_or(name));
-    let content = format!("{name}\n{token}\n");
-    write_token_file_inner(token_dir, &base, &content, name)
-}
-
-// ── REFRM / REFMB ─────────────────────────────────────────────────────────────
+// ── REFRM ─────────────────────────────────────────────────────────────────────
 
 fn handle_refresh_response(response: &str) {
     let (ok_lines, failed) = split_batch_response(response);
     for msg in ok_lines {
-        // ROOM_REFRESHED "<room>" expires:<ts> was:<ts> seats:<n>
-        // SEAT_REFRESHED "<room>" "<member>" expires:<ts> was:<ts>
+        // ROOM_REFRESHED "<room>" expires:<ts> was:<ts>
         let fields = parse_quoted_line(msg);
-        let tagged = |tag: &str| {
-            fields
-                .iter()
-                .skip(2)
-                .find_map(|f| f.strip_prefix(tag))
-                .unwrap_or("?")
-        };
-        match fields.first().map(|s| s.as_str()) {
-            Some("ROOM_REFRESHED") if fields.len() >= 5 => {
-                println!("Room token refreshed.");
-                println!("  Name:       {}", fields[1]);
-                println!("  Seats:      {}", tagged("seats:"));
-            }
-            Some("SEAT_REFRESHED") if fields.len() >= 5 => {
-                println!("Seat token refreshed.");
-                println!("  Room:       {}", fields[1]);
-                println!("  Member:     {}", fields[2]);
-            }
-            _ => {
-                println!("{msg}");
-                continue;
-            }
+        if fields.first().map(|s| s.as_str()) != Some("ROOM_REFRESHED") || fields.len() < 4 {
+            println!("{msg}");
+            continue;
         }
-        let (expires, was) = (tagged("expires:"), tagged("was:"));
+        println!("Room refreshed.");
+        println!("  Name:       {}", fields[1]);
+        let (expires, was) = (tagged(&fields, "expires:"), tagged(&fields, "was:"));
         if expires == was {
             println!("  Expires:    {} (unchanged)", format_unix_ts(expires));
         } else {
@@ -767,118 +801,6 @@ fn handle_kckall_response(response: &str) {
     exit_if_failed(failed);
 }
 
-// ── ADDMB ─────────────────────────────────────────────────────────────────────
-
-fn handle_addmb_response(response: &str, file_hint: Option<&str>, token_dir: &Path) {
-    let (ok_lines, failed) = split_batch_response(response);
-    for msg in ok_lines {
-        // SEAT_CREATED "<room>" "<member>" <seat_token> <expires_unix>
-        let fields = parse_quoted_line(msg);
-        if fields.first().map(|s| s.as_str()) == Some("SEAT_CREATED") && fields.len() >= 4 {
-            let (room, member, seat_token) = (&fields[1], &fields[2], &fields[3]);
-            let expires = fields.get(4).map(|s| s.as_str()).unwrap_or("?");
-            let (tok_path, reused) =
-                write_seat_token_file(room, member, seat_token, file_hint, token_dir);
-            println!("Seat token created.");
-            println!("  Room:       {room}");
-            println!("  Member:     {member}");
-            println!("  Token file: {}{}", tok_path.display(), reuse_note(reused));
-            println!("  Expires:    {}", format_unix_ts(expires));
-        } else {
-            println!("{msg}");
-        }
-    }
-    exit_if_failed(failed);
-}
-
-/// Write a 3-line seat token file at `token_dir/user/<room>/<member>.tok`, mode 0600.
-///
-/// The room name becomes a per-room subdirectory and the member name the filename,
-/// so seats are grouped by room and self-describing on disk. Both components are
-/// passed through `sanitize_filename` (room names may legally contain characters
-/// like `/` that are unsafe in a path). If `file_hint` is supplied it overrides the
-/// member-name filename. Collisions are resolved by the shared unique-name rule
-/// (`_1`, `_2`, …) within the room subdirectory.
-fn write_seat_token_file(
-    room: &str,
-    member: &str,
-    seat_token: &str,
-    file_hint: Option<&str>,
-    token_dir: &Path,
-) -> (PathBuf, bool) {
-    let room_dir = token_dir.join("user").join(sanitize_filename(room));
-    let base = sanitize_filename(file_hint.unwrap_or(member));
-    let content = format!("{room}\n{member}\n{seat_token}\n");
-    write_token_file_inner(&room_dir, &base, &content, member)
-}
-
-// ── DELMB ─────────────────────────────────────────────────────────────────────
-
-fn handle_delmb_response(response: &str) {
-    let (ok_lines, failed) = split_batch_response(response);
-    let mut deleted = 0;
-    for msg in ok_lines {
-        // SEAT_DELETED "<room>" "<member>"
-        let fields = parse_quoted_line(msg);
-        if fields.first().map(|s| s.as_str()) == Some("SEAT_DELETED") && fields.len() >= 3 {
-            println!("Seat token deleted: {}", fields[2]);
-            deleted += 1;
-        } else {
-            println!("{msg}");
-        }
-    }
-    if deleted > 0 {
-        println!("  Note: local token files (if any) were NOT removed.");
-    }
-    exit_if_failed(failed);
-}
-
-// ── LSMB ──────────────────────────────────────────────────────────────────────
-
-fn handle_lsmb_response(response: &str) {
-    let lines = multiline_response_lines(response);
-    let first = lines[0];
-
-    if let Some(count_str) = first.strip_prefix('*') {
-        let count: usize = match count_str.trim().parse() {
-            Ok(n) => n,
-            Err(_) => {
-                eprintln!(
-                    "error: malformed server response (expected count, got {:?})",
-                    count_str.trim()
-                );
-                std::process::exit(1);
-            }
-        };
-        if count == 0 {
-            println!("No seat tokens registered.");
-            return;
-        }
-        println!("{count} seat token(s):\n");
-        for line in &lines[1..] {
-            if line.is_empty() {
-                continue;
-            }
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let raw = fields.first().copied().unwrap_or("?");
-            let member = raw.trim_matches('"');
-            let created = fields
-                .iter()
-                .find_map(|f| f.strip_prefix("created:"))
-                .unwrap_or("?");
-            let expires = fields
-                .iter()
-                .find_map(|f| f.strip_prefix("expires:"))
-                .unwrap_or("?");
-            println!("  {member}");
-            println!("    Created: {}", format_unix_ts(created));
-            println!("    Expires: {}", format_unix_ts(expires));
-        }
-    } else {
-        println!("{response}");
-    }
-}
-
 // ── DUMP ──────────────────────────────────────────────────────────────────────
 
 /// Print the YAML diagnostic body verbatim so it can be piped to `yq`. The
@@ -912,7 +834,7 @@ fn handle_reload_response(response: &str) {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Split a multi-line server response into its lines, handling the shared
-/// preamble for the LSRM/GTRM/LSMB list handlers (M-R4-C06): exit on an empty
+/// preamble for the list handlers (M-R4-C06): exit on an empty
 /// response or a server-error (`-`) first line. Returns the lines on success.
 fn multiline_response_lines(response: &str) -> Vec<&str> {
     let lines: Vec<&str> = response.lines().collect();
@@ -925,83 +847,6 @@ fn multiline_response_lines(response: &str) -> Vec<&str> {
         std::process::exit(1);
     }
     lines
-}
-
-/// Open a new token file at `path`, permissioned so only the owning account can
-/// read it — mode `0600` on Unix; on Windows, `create_new` under the user's own
-/// profile inherits a same-user ACL, the accepted equivalent (no `chmod`-analog
-/// call is needed).
-#[cfg(unix)]
-fn open_token_file(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-#[cfg(windows)]
-fn open_token_file(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-}
-
-/// Shared inner writer: collision-safe, permissioned token file creation.
-/// Finds a free path under `dir` with base `base`, writes `content`, returns the path.
-fn write_token_file_inner(dir: &Path, base: &str, content: &str, label: &str) -> (PathBuf, bool) {
-    use std::io::Write;
-
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        eprintln!(
-            "warning: could not create token directory {}: {e}",
-            dir.display()
-        );
-    }
-
-    // Walk `<base>.tok`, `<base>_1.tok`, … : the first identical file is reused
-    // (re-running a command must not litter near-duplicates), the first free slot
-    // is where a new file goes.
-    let names =
-        std::iter::once(format!("{base}.tok")).chain((1..=999).map(|n| format!("{base}_{n}.tok")));
-    let mut path = None;
-    for name in names {
-        let candidate = dir.join(name);
-        if !candidate.exists() {
-            path = Some(candidate);
-            break;
-        }
-        if std::fs::read_to_string(&candidate).is_ok_and(|existing| existing == content) {
-            return (candidate, true);
-        }
-    }
-    let Some(path) = path else {
-        eprintln!(
-            "error: no free token filename for '{label}' in {}",
-            dir.display()
-        );
-        std::process::exit(1);
-    };
-
-    match open_token_file(&path) {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(content.as_bytes()) {
-                eprintln!(
-                    "warning: could not write token file {}: {e}",
-                    path.display()
-                );
-            }
-        }
-        Err(e) => {
-            eprintln!(
-                "warning: could not create token file {}: {e}",
-                path.display()
-            );
-        }
-    }
-
-    (path, false)
 }
 
 /// Convert a raw Unix timestamp string (e.g. "1749340800") to a human-readable
@@ -1057,77 +902,5 @@ mod tests {
     fn test_format_unix_ts_passthrough_non_numeric() {
         assert_eq!(format_unix_ts("?"), "?");
         assert_eq!(format_unix_ts("unknown"), "unknown");
-    }
-
-    #[test]
-    fn test_seat_token_file_path_layout() {
-        // Default layout: tokens/user/<room>/<member>.tok with the 3-line body.
-        let dir = tempfile::TempDir::new().unwrap();
-        let (path, reused) = write_seat_token_file("qa-room", "alice", "tok-abc", None, dir.path());
-        assert!(!reused);
-        assert_eq!(
-            path,
-            dir.path().join("user").join("qa-room").join("alice.tok")
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "qa-room\nalice\ntok-abc\n"
-        );
-    }
-
-    #[test]
-    fn test_seat_token_file_collision_gets_suffix_within_room_dir() {
-        // A second seat for the same room+member gets a numeric suffix in the
-        // same room subdirectory, not an overwrite.
-        let dir = tempfile::TempDir::new().unwrap();
-        let (p1, _) = write_seat_token_file("room1", "bob", "t1", None, dir.path());
-        let (p2, _) = write_seat_token_file("room1", "bob", "t2", None, dir.path());
-        assert_eq!(p1, dir.path().join("user").join("room1").join("bob.tok"));
-        assert_eq!(p2, dir.path().join("user").join("room1").join("bob_1.tok"));
-    }
-
-    #[test]
-    fn test_seat_token_file_hint_overrides_member_filename() {
-        // --file overrides the member-name filename but keeps the room subdirectory.
-        let dir = tempfile::TempDir::new().unwrap();
-        let (path, _) = write_seat_token_file("room1", "carol", "tok", Some("custom"), dir.path());
-        assert_eq!(
-            path,
-            dir.path().join("user").join("room1").join("custom.tok")
-        );
-    }
-
-    #[test]
-    fn test_seat_token_file_identical_content_is_reused() {
-        // Re-running addmb with the same credential must not write bob_1.tok.
-        let dir = tempfile::TempDir::new().unwrap();
-        let (p1, r1) = write_seat_token_file("room1", "bob", "t1", None, dir.path());
-        let (p2, r2) = write_seat_token_file("room1", "bob", "t1", None, dir.path());
-        assert!(!r1 && r2, "second identical write must be reported reused");
-        assert_eq!(p1, p2);
-        assert!(!p1.with_file_name("bob_1.tok").exists());
-    }
-
-    #[test]
-    fn test_seat_token_file_reuses_identical_suffixed_file() {
-        // bob.tok differs, bob_1.tok matches: reuse bob_1.tok rather than make bob_2.tok.
-        let dir = tempfile::TempDir::new().unwrap();
-        write_seat_token_file("room1", "bob", "t1", None, dir.path());
-        let (p2, _) = write_seat_token_file("room1", "bob", "t2", None, dir.path());
-        let (p3, reused) = write_seat_token_file("room1", "bob", "t2", None, dir.path());
-        assert!(reused);
-        assert_eq!(p2, p3);
-    }
-
-    #[test]
-    fn test_room_token_file_identical_content_is_reused() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let (p1, _) = write_token_file("alpha", "tok", None, dir.path());
-        let (p2, reused) = write_token_file("alpha", "tok", None, dir.path());
-        assert!(reused);
-        assert_eq!(p1, p2);
-        let (p3, reused) = write_token_file("alpha", "other", None, dir.path());
-        assert!(!reused);
-        assert_eq!(p3, dir.path().join("alpha_1.tok"));
     }
 }

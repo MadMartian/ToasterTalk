@@ -12,8 +12,15 @@ use tracing::info;
 pub struct RosterResult {
     /// The authoritative room name (taken from the store, not from caller input).
     pub room_name: String,
-    /// Member names currently registered in the room, sorted for stable output.
-    pub members: Vec<MemberName>,
+    /// Members currently registered in the room, sorted by name for stable output.
+    pub members: Vec<RosterEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterEntry {
+    pub name: MemberName,
+    /// The member's own description of itself, else the one on its muffin.
+    pub description: Option<String>,
 }
 
 /// List the members of a room the caller's session belongs to (TDD 5.3).
@@ -29,15 +36,8 @@ pub async fn handle_members(
     session_token: SessionToken,
     room_name: String,
 ) -> Result<RosterResult, Error> {
-    // Resolve the room name to its token up front (rubric: an unknown room name
-    // is a descriptive error, not a silent empty roster).
-    let room_token = {
-        let store_read = store.read().await;
-        store_read
-            .get_by_name(&room_name)
-            .map(|r| r.token.clone())
-            .ok_or_else(|| Error::RoomNotFound(room_name.clone()))?
-    };
+    // Rubric: an unknown room name is a descriptive error, not a silent empty roster.
+    store.read().await.require(&room_name)?;
 
     let mut members = {
         let mut app_write = app.write().await;
@@ -47,18 +47,24 @@ pub async fn handle_members(
         // enforces set-membership: NotConnectedToRoom if this session has not
         // joined `room_name`.
         let (member_name, room_state) =
-            app_write.room_membership_mut(&session_token, room_token.as_str(), &room_name)?;
+            app_write.room_membership_mut(&session_token, &room_name)?;
 
         // Listing the roster is member activity; refresh this room's last_seen.
         if let Some(me) = room_state.members.get_mut(&member_name) {
             me.last_seen = Instant::now();
         }
 
-        let members: Vec<MemberName> = room_state.members.keys().cloned().collect();
-        members
+        room_state
+            .members
+            .iter()
+            .map(|(name, member)| RosterEntry {
+                name: name.clone(),
+                description: member.description.clone(),
+            })
+            .collect::<Vec<_>>()
     }; // app lock released
 
-    members.sort();
+    members.sort_by(|a, b| a.name.cmp(&b.name));
 
     info!(
         room = %room_name,
@@ -76,35 +82,36 @@ mod tests {
     use crate::{
         rooms::RoomStore,
         state::AppState,
-        test_support::TEST_MASTER_SECRET,
-        tools::{connect::handle_connect, join::handle_join_room_token},
+        test_support::{join_as, room_muffin},
+        tools::connect::handle_connect,
     };
     use tempfile::TempDir;
 
     async fn setup(dir: &TempDir) -> (SharedAppState, Arc<RwLock<RoomStore>>, SessionToken) {
         let store_path = dir.path().join("rooms.yaml");
         let mut store = RoomStore::load(store_path).unwrap();
-        let room = store
-            .create("testroom".into(), 30, 50, TEST_MASTER_SECRET)
-            .await
-            .unwrap();
-        let token = room.token.to_string();
+        let room = store.create("testroom".into(), 30, 50).await.unwrap();
+        let token = room_muffin(&room.name).await;
         let store = Arc::new(RwLock::new(store));
         let app = AppState::new();
 
         let s1 = handle_connect(&app, None).await.unwrap().session_token;
-        handle_join_room_token(&app, &store, s1, token.clone(), "alice".into())
+        join_as(&app, &store, s1, token.clone(), "alice".into())
             .await
             .unwrap();
         let s2 = handle_connect(&app, None).await.unwrap().session_token;
-        handle_join_room_token(&app, &store, s2, token.clone(), "bob".into())
+        join_as(&app, &store, s2, token.clone(), "bob".into())
             .await
             .unwrap();
         let carol = handle_connect(&app, None).await.unwrap().session_token;
-        handle_join_room_token(&app, &store, carol.clone(), token, "carol".into())
+        join_as(&app, &store, carol.clone(), token, "carol".into())
             .await
             .unwrap();
         (app, store, carol)
+    }
+
+    fn names(roster: &RosterResult) -> Vec<&str> {
+        roster.members.iter().map(|m| m.name.as_str()).collect()
     }
 
     #[tokio::test]
@@ -118,7 +125,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.room_name, "testroom");
-        assert_eq!(result.members, vec!["alice", "bob", "carol"]);
+        assert_eq!(names(&result), vec!["alice", "bob", "carol"]);
     }
 
     #[tokio::test]
@@ -130,7 +137,7 @@ mod tests {
         store
             .write()
             .await
-            .create("other-room".into(), 30, 50, TEST_MASTER_SECRET)
+            .create("other-room".into(), 30, 50)
             .await
             .unwrap();
 
@@ -171,19 +178,16 @@ mod tests {
         // either one, not just "the" one room.
         let dir = TempDir::new().unwrap();
         let (app, store, carol_session) = setup(&dir).await;
-        let second_room_token = {
+        let second_muffin = {
             let mut s = store.write().await;
-            s.create("second-room".into(), 30, 50, TEST_MASTER_SECRET)
-                .await
-                .unwrap()
-                .token
-                .to_string()
+            s.create("second-room".into(), 30, 50).await.unwrap();
+            room_muffin("second-room").await
         };
-        handle_join_room_token(
+        join_as(
             &app,
             &store,
             carol_session.clone(),
-            second_room_token,
+            second_muffin,
             "carol2".into(),
         )
         .await
@@ -192,11 +196,11 @@ mod tests {
         let first = handle_members(&app, &store, carol_session.clone(), "testroom".into())
             .await
             .unwrap();
-        assert_eq!(first.members, vec!["alice", "bob", "carol"]);
+        assert_eq!(names(&first), vec!["alice", "bob", "carol"]);
 
         let second = handle_members(&app, &store, carol_session, "second-room".into())
             .await
             .unwrap();
-        assert_eq!(second.members, vec!["carol2"]);
+        assert_eq!(names(&second), vec!["carol2"]);
     }
 }

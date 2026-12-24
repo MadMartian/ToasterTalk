@@ -54,7 +54,7 @@ async fn test_sweep_discards_expired_messages() {
         }
     }
 
-    do_sweep(&app, &store, 1800, 0).await;
+    do_sweep(&app, &store, &*common::keyring().await, 1800, 0).await;
 
     // Alice's inbox must be empty after the sweep.
     let result = handle_receive(&app, &store, alice, 0, None, None, usize::MAX)

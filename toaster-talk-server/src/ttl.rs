@@ -1,24 +1,25 @@
 use crate::{
     config::Config,
-    rooms::{RoomStore, RoomToken},
+    keyring::Keyring,
+    rooms::{now_ms, RoomName, RoomStore},
     state::{AuthMethod, MemberName, SharedAppState},
 };
 use arc_swap::ArcSwap;
 use std::{
-    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
-/// Execute one sweep cycle: evict expired messages, expired rooms, expired seat
-/// tokens, idle non-seat members, and (when `seat_idle_ttl_secs > 0`) dead seat
+/// Execute one sweep cycle: evict expired messages, expired rooms,
+/// spent burns, idle non-seat members, and (when `seat_idle_ttl_secs > 0`) dead seat
 /// members.
 /// Extracted from `run_sweeper` so integration tests can trigger a sweep directly.
 pub async fn do_sweep(
     app: &SharedAppState,
     store: &Arc<RwLock<RoomStore>>,
+    keyring: &Keyring,
     member_idle_ttl_secs: u64,
     seat_idle_ttl_secs: u64,
 ) {
@@ -58,9 +59,7 @@ pub async fn do_sweep(
     if !expired_rooms.is_empty() {
         let mut app_write = app.write().await;
         for room in &expired_rooms {
-            app_write
-                .evict_room(&room.token, &room.name, "room expired")
-                .await;
+            app_write.evict_room(&room.name, "room expired").await;
         }
         warn!(
             evicted_messages = total_evicted_messages,
@@ -76,13 +75,24 @@ pub async fn do_sweep(
         debug!("TTL sweep complete — nothing to evict");
     }
 
-    // ── Step 3: sweep expired seat tokens ────────────────────────────────────
+    // ── Step 3: drop burns that no longer matter ─────────────────────────────
+    //
+    // A burn on a muffin that never expires stays until it is unburnt or its key is
+    // removed: the one exception to the rule that every piece of server data has a TTL.
     {
         let mut store_write = store.write().await;
-        match store_write.remove_expired_seats().await {
-            Ok(n) if n > 0 => info!(swept = n, "TTL sweep: expired seat tokens removed"),
+        let dropped = match now_ms() {
+            Ok(now) => {
+                store_write
+                    .drop_spent_burns(now, |id| keyring.holds(id))
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        match dropped {
+            Ok(n) if n > 0 => info!(dropped = n, "TTL sweep: spent burns dropped"),
             Ok(_) => {}
-            Err(e) => warn!(error = %e, "TTL sweeper failed to remove expired seat tokens"),
+            Err(e) => warn!(error = %e, "TTL sweeper failed to drop spent burns"),
         }
     }
 
@@ -90,8 +100,8 @@ pub async fn do_sweep(
     //
     // Each member is judged against the idle TTL for its auth tier, anchored on
     // `last_seen`:
-    //   • room-token members → `member_idle_ttl_secs` (the ephemeral tier).
-    //   • seat members        → `seat_idle_ttl_secs`, the *dead-seat* threshold
+    //   • room-muffin members → `member_idle_ttl_secs` (the ephemeral tier).
+    //   • seat members         → `seat_idle_ttl_secs`, the *dead-seat* threshold
     //     (0 = disabled, seats fully exempt — the pre-reaper behavior). Seats are
     //     NOT exempt by default anymore: a seat whose client died would otherwise
     //     linger forever, black-holing every message sent to its inbox (the reaper
@@ -101,20 +111,9 @@ pub async fn do_sweep(
     // and the wait is itself bounded by `max_receive_timeout_secs` — a dead-but-parked
     // agent self-terminates at its deadline and becomes evictable on the next sweep.
     // This is why a short seat TTL is safe: a legitimately-idle seat agent holds a
-    // long receive and is never eligible. Run after the seat-token sweep so a member
-    // whose seat was just removed is still judged by its auth method (provenance),
-    // not by the now-absent seat. Room expiry (step 2) already caps every member.
+    // long receive and is never eligible. A muffin's own expiration plays no part: it
+    // is checked on `join` only. Room expiry (step 2) already caps every member.
     {
-        // Token→name map for log lines, captured under a brief store read lock.
-        let room_names: HashMap<RoomToken, String> = {
-            let store_read = store.read().await;
-            store_read
-                .list()
-                .iter()
-                .map(|r| (r.token.clone(), r.name.clone()))
-                .collect()
-        };
-
         let member_ttl = Duration::from_secs(member_idle_ttl_secs);
         // seat_idle_ttl_secs == 0 disables seat reaping entirely.
         let seat_ttl = (seat_idle_ttl_secs > 0).then(|| Duration::from_secs(seat_idle_ttl_secs));
@@ -122,34 +121,28 @@ pub async fn do_sweep(
 
         // Collect victims first, then evict — never mutate while iterating. A member
         // parked in a live receive is always skipped (see the block comment above).
-        let mut victims: Vec<(RoomToken, MemberName, &'static str)> = Vec::new();
-        for (room_token, room_state) in &app_write.rooms {
+        let mut victims: Vec<(RoomName, MemberName, &'static str)> = Vec::new();
+        for (room, room_state) in &app_write.rooms {
             for (member_name, member) in &room_state.members {
                 if member.inbox.is_receive_active() {
                     continue;
                 }
                 let idle = member.last_seen.elapsed();
-                let (over_ttl, reason) = match member.auth {
-                    AuthMethod::RoomToken => (idle > member_ttl, "idle TTL expired"),
+                let (over_ttl, reason) = match member.admission.auth {
+                    AuthMethod::Room => (idle > member_ttl, "idle TTL expired"),
                     AuthMethod::Seat => match seat_ttl {
                         Some(t) => (idle > t, "seat idle TTL expired (dead seat reaped)"),
                         None => (false, ""),
                     },
                 };
                 if over_ttl {
-                    victims.push((room_token.clone(), member_name.clone(), reason));
+                    victims.push((room.clone(), member_name.clone(), reason));
                 }
             }
         }
 
-        for (room_token, member_name, reason) in &victims {
-            let room_name = room_names
-                .get(room_token)
-                .cloned()
-                .unwrap_or_else(|| room_token.as_str().to_string());
-            app_write
-                .evict_member(room_token.as_str(), &room_name, member_name, reason)
-                .await;
+        for (room, member_name, reason) in &victims {
+            app_write.evict_member(room, member_name, reason).await;
         }
 
         if !victims.is_empty() {
@@ -198,6 +191,7 @@ pub async fn do_sweep(
 pub async fn run_sweeper(
     app: SharedAppState,
     store: Arc<RwLock<RoomStore>>,
+    keyring: Arc<Keyring>,
     config: Arc<ArcSwap<Config>>,
 ) {
     info!(
@@ -216,6 +210,13 @@ pub async fn run_sweeper(
             )
         };
         tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-        do_sweep(&app, &store, member_idle_ttl_secs, seat_idle_ttl_secs).await;
+        do_sweep(
+            &app,
+            &store,
+            &keyring,
+            member_idle_ttl_secs,
+            seat_idle_ttl_secs,
+        )
+        .await;
     }
 }

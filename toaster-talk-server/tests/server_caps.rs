@@ -23,18 +23,18 @@ use toaster_talk_server::{
     host_cap,
     server::{ReceiveParams, SendParams, ToasterServer},
     state::AppState,
-    tools::{connect::handle_connect, join::handle_join_room_token},
+    tools::connect::handle_connect,
 };
 
-/// Connect and join `room_token` as `member`, returning the session token.
+/// Connect and join with `muffin` as `member`, returning the session token.
 async fn connect_and_join(
     app: &toaster_talk_server::state::SharedAppState,
     store: &Arc<tokio::sync::RwLock<toaster_talk_server::rooms::RoomStore>>,
-    room_token: String,
+    muffin: String,
     member: &str,
 ) -> String {
     let session = handle_connect(app, None).await.unwrap().session_token;
-    handle_join_room_token(app, store, session.clone(), room_token, member.to_string())
+    common::join_as(app, store, session.clone(), muffin, member.to_string())
         .await
         .unwrap();
     // The MCP tool params carry the raw wire string.
@@ -56,7 +56,7 @@ async fn test_receive_timeout_is_capped_by_host_cap() {
     let room = common::create_room(&store, "room1").await;
     let session = connect_and_join(&app, &store, room, "alice").await;
 
-    let server = ToasterServer::new(app, store, config);
+    let server = ToasterServer::new(app, store, common::keyring().await, config);
 
     let start = Instant::now();
     host_cap::REQUEST_HOST_CAP
@@ -97,7 +97,7 @@ async fn test_send_with_reply_is_capped_by_host_cap() {
     // bob exists as a recipient but never replies, so only the cap ends the wait.
     let _bob = connect_and_join(&app, &store, room, "bob").await;
 
-    let server = ToasterServer::new(app, store, config);
+    let server = ToasterServer::new(app, store, common::keyring().await, config);
 
     let start = Instant::now();
     let result = host_cap::REQUEST_HOST_CAP
@@ -148,7 +148,7 @@ async fn test_receive_cap_signalled_in_response() {
     let room = common::create_room(&store, "room1").await;
     let session = connect_and_join(&app, &store, room, "alice").await;
 
-    let server = ToasterServer::new(app, store, config);
+    let server = ToasterServer::new(app, store, common::keyring().await, config);
 
     let result = host_cap::REQUEST_HOST_CAP
         .scope(Some(1), async {
@@ -198,7 +198,7 @@ async fn test_receive_no_cap_on_uncapped_session() {
     let _session_a = connect_and_join(&app, &store, room.clone(), "host-a").await;
     let session_b = connect_and_join(&app, &store, room, "host-b").await;
 
-    let server = ToasterServer::new(app, store, config);
+    let server = ToasterServer::new(app, store, common::keyring().await, config);
 
     // Host B requests a 0s timeout with no cap header — should time out immediately with no cap note.
     let result = host_cap::REQUEST_HOST_CAP
@@ -245,7 +245,7 @@ async fn test_server_side_max_clamps_receive_timeout() {
     let room = common::create_room(&store, "room1").await;
     let session = connect_and_join(&app, &store, room, "alice").await;
 
-    let server = ToasterServer::new(app, store, config);
+    let server = ToasterServer::new(app, store, common::keyring().await, config);
 
     let start = Instant::now();
     // Request 3600s but the server max is 0 — must return immediately.
@@ -286,7 +286,7 @@ async fn test_server_side_max_clamps_await_reply_secs() {
     let alice = connect_and_join(&app, &store, room.clone(), "alice").await;
     let _bob = connect_and_join(&app, &store, room, "bob").await;
 
-    let server = ToasterServer::new(app, store, config);
+    let server = ToasterServer::new(app, store, common::keyring().await, config);
 
     let start = Instant::now();
     // Request 3600s reply wait but the server max is 0 — must return immediately.

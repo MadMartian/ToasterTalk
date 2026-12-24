@@ -5,7 +5,10 @@ pub mod receive;
 pub mod roster;
 pub mod send;
 
-use crate::state::{MemberName, QueuedMessage};
+use crate::{
+    rooms::RoomName,
+    state::{MemberName, QueuedMessage},
+};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -50,12 +53,12 @@ impl std::fmt::Display for Timeout {
 pub struct InboxMessage {
     pub id: Uuid,
     pub from: MemberName,
-    /// Display name of the room this message was sent in. Every delivered message
+    /// The room this message was sent in. Every delivered message
     /// carries this because one session's shared inbox can hold traffic from
     /// several rooms at once — the recipient always knows where a message came
     /// from, even when `receive`'s room filter is omitted and messages from
     /// several rooms are returned together (TDD 3.10).
-    pub room: String,
+    pub room: RoomName,
     pub body: String,
     /// Human-readable time the message spent waiting in the queue, e.g. "2 minutes in queue".
     pub age: String,
@@ -67,10 +70,8 @@ pub struct InboxMessage {
     pub reply_expected_within_secs: Option<u64>,
 }
 
-impl InboxMessage {
-    /// `room_name` is the display name resolved by the caller (from `RoomStore`)
-    /// for the message's `room` token — state.rs deals in tokens, not names.
-    pub fn from_queued(m: QueuedMessage, room_name: String) -> Self {
+impl From<QueuedMessage> for InboxMessage {
+    fn from(m: QueuedMessage) -> Self {
         InboxMessage {
             age: format_age(m.enqueued_at),
             reply_expected_within_secs: m
@@ -78,7 +79,7 @@ impl InboxMessage {
                 .map(|d| d.saturating_duration_since(Instant::now()).as_secs()),
             id: m.id,
             from: m.from,
-            room: room_name,
+            room: m.room,
             body: m.body,
         }
     }
@@ -104,6 +105,18 @@ pub fn format_age(enqueued_at: Instant) -> String {
         .trim_end_matches(" ago")
         .to_string()
         + " in queue"
+}
+
+/// Quote and escape a string as a YAML double-quoted scalar on one line. For text that
+/// may hold YAML-significant characters but no control characters: names and
+/// descriptions. The two Unicode line breaks are escaped because YAML ends a line there.
+pub fn yaml_quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\u{2028}', "\\L")
+        .replace('\u{2029}', "\\P");
+    format!("\"{escaped}\"")
 }
 
 /// Format a slice of InboxMessages as YAML for MCP tool output.
@@ -154,6 +167,13 @@ mod tests {
     // Some, and is omitted entirely when None. Placement matters — the `body` block
     // scalar (`|`) swallows any following line, so the field must precede it.
     #[test]
+    fn yaml_quote_round_trips_awkward_text() {
+        let text = "a\\b \"c\" # d: \u{2028}\u{2029}é";
+        let back: String = serde_yml::from_str(&yaml_quote(text)).unwrap();
+        assert_eq!(back, text);
+    }
+
+    #[test]
     fn test_format_messages_yaml_reply_expected_present_and_absent() {
         let with = InboxMessage {
             id: Uuid::nil(),
@@ -203,7 +223,7 @@ mod tests {
         let base = |deadline| QueuedMessage {
             id: Uuid::nil(),
             from: mn("a"),
-            room: crate::rooms::RoomToken::from("rt".to_string()),
+            room: RoomName::from("rt"),
             body: "x".into(),
             enqueued_at: now,
             expires_at: now + Duration::from_secs(600),
@@ -211,8 +231,7 @@ mod tests {
         };
 
         // Future deadline → positive remaining, at most the window (truncated by as_secs).
-        let m =
-            InboxMessage::from_queued(base(Some(now + Duration::from_secs(120))), "room".into());
+        let m = InboxMessage::from(base(Some(now + Duration::from_secs(120))));
         assert!(
             matches!(m.reply_expected_within_secs, Some(n) if (118..=120).contains(&n)),
             "expected ~120s remaining; got {:?}",
@@ -220,7 +239,7 @@ mod tests {
         );
 
         // Elapsed deadline → saturates to Some(0): still signals intent, never underflows.
-        let m = InboxMessage::from_queued(base(Some(now - Duration::from_secs(5))), "room".into());
+        let m = InboxMessage::from(base(Some(now - Duration::from_secs(5))));
         assert_eq!(
             m.reply_expected_within_secs,
             Some(0),
@@ -229,7 +248,7 @@ mod tests {
 
         // No deadline → None.
         assert_eq!(
-            InboxMessage::from_queued(base(None), "room".into()).reply_expected_within_secs,
+            InboxMessage::from(base(None)).reply_expected_within_secs,
             None
         );
     }

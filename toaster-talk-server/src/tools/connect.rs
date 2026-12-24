@@ -13,7 +13,7 @@ pub struct ConnectResult {
 /// Mint a session token — identity only, never a room membership (TDD 1a).
 ///
 /// `connect` takes at most one optional input, `old_session_token`, and nothing
-/// else: no room token, no seat token, no member name, ever. Every room
+/// else: no muffin, no member name, ever. Every room
 /// membership an agent ever holds — including its very first — is created
 /// through `join`, not `connect`.
 ///
@@ -24,7 +24,7 @@ pub struct ConnectResult {
 ///   roomless token in its place (TDD 1a.4). Deliberate no-carryover: a
 ///   bearer-only `session_token` presentation must never be sufficient, by
 ///   itself, to recover any room — recovery always goes back through `join`,
-///   using the room or seat token the agent still holds. A stale/unrecognized
+///   using the muffin the agent still holds. A stale/unrecognized
 ///   `old_session_token` is not an error — it is simply ignored, since it names
 ///   nothing worth invalidating and a fresh mint is issued regardless.
 pub async fn handle_connect(
@@ -94,11 +94,12 @@ mod tests {
         {
             let mut state = app.write().await;
             state.register_room_membership(
-                crate::rooms::RoomToken::from("rt".to_string()),
+                crate::rooms::RoomName::from("rt"),
                 crate::test_support::mn("alice"),
                 &first,
                 std::time::Instant::now(),
-                crate::state::AuthMethod::RoomToken,
+                crate::test_support::admission(crate::state::AuthMethod::Room),
+                None,
             );
         }
 
