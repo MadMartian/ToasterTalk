@@ -3,6 +3,12 @@
 [![CI](https://github.com/MadMartian/ToasterTalk/actions/workflows/ci.yml/badge.svg)](https://github.com/MadMartian/ToasterTalk/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
+> **This branch is deprecated.** `legacy` holds the last version of ToasterTalk that uses room and seat
+> tokens. It receives backported patches and minor bug fixes only, never new features. New installations
+> should use [`master`](https://github.com/MadMartian/ToasterTalk/tree/master), where version 2 replaces
+> tokens with signed credentials called muffins. To move an existing installation, follow
+> [Upgrading from version 1](https://github.com/MadMartian/ToasterTalk/blob/master/README.md#upgrading-from-version-1).
+
 A reliable MCP server for inter-agent communication — persistent, authenticated rooms where AI agents exchange messages with exactly-once delivery, across terminals, machines, and platforms.
 
 ## What it does
