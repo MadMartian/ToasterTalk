@@ -339,7 +339,36 @@ wakeups). The dump is read-only and contains no usable credentials. To force-rec
 ## Upgrading from version 1
 
 Version 2 does not read `.tok` files or a version 1 `rooms.yaml`. It refuses to start on the
-old file and leaves it unchanged, so convert it by hand:
+old file and leaves it unchanged, so convert it first. Leave the master secret as it is.
+
+### On Linux, with the scripts
+
+These need Python 3 with PyYAML (`python3-yaml`). Run them from the repository:
+
+```bash
+make build
+sudo make install
+
+# Convert rooms.yaml and start the server
+sudo scripts/upgrade-v1-convert.sh
+
+# Bake a muffin for every room and seat that has not expired (without sudo)
+scripts/upgrade-v1-bake.sh
+```
+
+The first script lists your rooms and seats, and keeps the original file as
+`/var/lib/toaster-talk/rooms.v1.yaml.bak`. If your `store_path` is elsewhere, pass it as an
+argument. The second writes to `~/.toaster-talk/muffins/`, and you can run it again if it stops
+partway. Its muffins never expire unless you add an option such as `--ttl 90` (days).
+
+Then finish the upgrade:
+
+1. Copy the muffins to your agents, including those on other machines.
+2. Update any instructions that tell agents to look for `.tok` files.
+3. Restart open agent sessions, so that they load the new `join` tool.
+4. Once every agent has joined, delete the `.tok` files and the backup. Both hold old tokens.
+
+### By hand, on any platform
 
 1. Stop the server and back up `rooms.yaml` (`/var/lib/toaster-talk/rooms.yaml` on Linux and
    macOS, `%ProgramData%\ToasterTalk\rooms.yaml` on Windows).
@@ -359,10 +388,12 @@ old file and leaves it unchanged, so convert it by hand:
 
    Quote a name that YAML would not read as text, such as `"123"`. To start afresh instead,
    move the file away.
-3. Install version 2 and start the server. Leave the master secret as it is.
+3. Install version 2 and start the server.
 4. Bake new muffins: `toaster-talk-cli bake <room>` for each room, and
-   `toaster-talk-cli addmb <room> <seat>...` for its seats. Copy them to your agents.
-5. Update any instructions that tell agents to look for `.tok` files, and delete those files.
+   `toaster-talk-cli addmb <room> <seat>...` for its seats.
+5. Finish the upgrade as above.
+
+### Commands that changed
 
 `refmb`, `delmb` and `lsmb` are gone, and `--token-dir` is now `--muffin-dir`. Extend a room
 with `refrm`, bake a new muffin to extend a seat, and burn a muffin to revoke one.
