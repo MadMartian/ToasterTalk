@@ -1,6 +1,7 @@
 INSTALL_BIN  := /usr/local/bin
 CONFIG_DIR   := /etc/toaster-talk
 SYSTEMD_DIR  := /etc/systemd/system
+BASH_COMP_DIR := /usr/local/share/bash-completion/completions
 SERVICE_NAME := toaster-talk
 
 DEV_STATE    := target/dev-instance
@@ -128,6 +129,7 @@ _install-linux:
 	install -m 755 target/release/toaster-talk-server $(INSTALL_BIN)/
 	install -m 755 target/release/toaster-talk-cli    $(INSTALL_BIN)/
 	install -m 644 deploy/toaster-talk.service $(SYSTEMD_DIR)/$(SERVICE_NAME).service
+	install -D -m 644 deploy/toaster-talk-cli.bash $(BASH_COMP_DIR)/toaster-talk-cli
 	@mkdir -p $(CONFIG_DIR)
 	@if [ ! -f $(CONFIG_DIR)/config.toml ]; then \
 		install -m 644 deploy/config.example.toml $(CONFIG_DIR)/config.toml; \
@@ -148,6 +150,7 @@ _uninstall-linux:
 	rm -f $(INSTALL_BIN)/toaster-talk-server
 	rm -f $(INSTALL_BIN)/toaster-talk-cli
 	rm -f $(SYSTEMD_DIR)/$(SERVICE_NAME).service
+	rm -f $(BASH_COMP_DIR)/toaster-talk-cli
 	systemctl daemon-reload
 
 # ── macOS (launchd) ──────────────────────────────────────────────────────────

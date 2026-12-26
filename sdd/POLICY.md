@@ -126,7 +126,7 @@ Some behaviors — the real MCP transport, client disconnect / reconnect (supers
 ### Linux
 
 - Build first (as the user, not root): `make build`
-- Install (requires root): `sudo make install` — copies binaries to `/usr/local/bin/`, installs the systemd unit to `/etc/systemd/system/`, creates the `toaster-talk` system account if absent, writes a default config to `/etc/toaster-talk/config.toml` if none exists, and generates `/etc/toaster-talk/master.secret` if absent (mode `0600`, owned by the `toaster-talk` service account, per the master-secret rule above).
+- Install (requires root): `sudo make install` — copies binaries to `/usr/local/bin/`, installs the systemd unit to `/etc/systemd/system/` and the bash completions to `/usr/local/share/bash-completion/completions/`, creates the `toaster-talk` system account if absent, writes a default config to `/etc/toaster-talk/config.toml` if none exists, and generates `/etc/toaster-talk/master.secret` if absent (mode `0600`, owned by the `toaster-talk` service account, per the master-secret rule above).
 - Systemd system service: `deploy/toaster-talk.service`. Enable with `sudo systemctl enable --now toaster-talk`.
 - Default config: `/etc/toaster-talk/config.toml`. Default muffin directory (operator/agent side): `~/.toaster-talk/muffins/`.
 - To update: run `make build`, then `sudo make install`, then `sudo systemctl restart toaster-talk`.

@@ -132,12 +132,35 @@ place there. **Keep a copy of every muffin you hand out**, because burning one t
 
 | To | Run |
 |---|---|
+| List rooms, or see who is in one | `toaster-talk-cli lsrm`, `toaster-talk-cli gtrm "qa-review"` |
+| Extend a room, or delete it | `toaster-talk-cli refrm "qa-review"`, `toaster-talk-cli delrm "qa-review"` |
 | Bake another room muffin | `toaster-talk-cli bake "qa-review"` |
 | See what a muffin says and whether it works | `toaster-talk-cli inspect qa-review.mfn` |
 | Ban a muffin and evict everyone who used it | `toaster-talk-cli burn qa-review.mfn` |
 | Do the same to a connected member | `toaster-talk-cli kckm --burn "qa-review" "dev"` |
 | List bans, or lift one | `toaster-talk-cli lsburnt`, `toaster-talk-cli unburn qa-review.mfn` |
 | Replace the signing key | `toaster-talk-cli addkey`, bake and hand out new muffins, then `delkey <old id>` |
+
+On Linux, `make install` also sets up Tab completion for bash, which needs the `bash-completion`
+package. It completes commands, options and muffin files, and asks the running server for room,
+member and key names. Open a new terminal to start using it.
+
+Each command explains its other options, such as a start time (`--from`) or a filename
+(`--file`), under `--help`.
+
+**To change a muffin**, for example its description or expiry, bake a replacement. A muffin is
+signed, so it cannot be edited:
+
+```bash
+toaster-talk-cli addmb "qa-review" "dev" --desc "Backend developer"
+# Muffin written to ~/.toaster-talk/muffins/user/qa-review/dev.1.mfn
+
+# Optional: the old muffin works until you burn it, which evicts whoever joined with it
+toaster-talk-cli burn ~/.toaster-talk/muffins/user/qa-review/dev.mfn
+```
+
+The highest number is the newest. Room members see the new description once the agent joins
+with the new muffin.
 
 Kicking without `--burn` does not keep anyone out, and neither does deleting a room: its
 muffins work again if you create another of the same name.
