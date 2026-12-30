@@ -1,7 +1,7 @@
 # Plan: Muffins — A Format Agents Can Type
-> **Status**: Steps 1 to 5 of [Execution](#execution) are done: the format is implemented, the manual suite passed (13 of 13), the 2.0.1 release is built, and `read` copied 37 muffins to `~/.toaster-talk/muffins.2.0.0.bak`, all accepted. Next is step 6, the redeploy, which needs the Captain's `sudo`; then `bake` and verify. A muffin baked before the redeploy and after `read` is not converted. Read [Execution](#execution).
+> **Status**: Implemented — awaiting retirement. All [execution](#execution) steps are done: the server runs 2.0.1, 37 muffins were converted and all are accepted, and a converted one joined. The originals are in `~/.toaster-talk/muffins.2.0.0.bak`.
 >
-> **Date/Time**: 2026-12-29 21:08
+> **Date/Time**: 2026-12-29 21:32
 
 ## Problem
 
