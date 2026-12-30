@@ -8,6 +8,7 @@ This is a living register of known problems, limitations, and deferred concerns.
 | ISS-013 | A misplaced or misspelled config key is silently ignored | Medium |
 | ISS-015 | A wait ended by eviction reports `preempted` | Medium |
 | ISS-016 | End-to-end CLI tests can run a stale CLI binary | Medium |
+| ISS-017 | The CLI panics when its output pipe closes early | Low |
 
 ## Closed issues
 
@@ -90,3 +91,15 @@ The tests in `toaster-talk-server/tests` run `toaster-talk-cli` from the debug t
 **Workaround**: run `cargo build` before `cargo test`.
 
 **Mitigation options**: add the debug build to the pipeline, or have the test helper build the binary before first use.
+
+---
+
+## ISS-017 — The CLI panics when its output pipe closes early
+
+**Area**: CLI
+**Severity**: Low (noise and a failing exit status; nothing is lost)
+**Status**: Open
+
+Piping output into a command that stops reading, as in `toaster-talk-cli inspect <file> | head -1`, ends in a panic: `failed printing to stdout: Broken pipe`. The cause is that `println!` panics when a write fails.
+
+**Mitigation options**: write output with `writeln!` and exit quietly on a broken pipe, or restore the default `SIGPIPE` behaviour on Unix.

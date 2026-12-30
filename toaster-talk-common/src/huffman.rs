@@ -5,8 +5,9 @@
 //! starting from all zeros. Fields are packed bit to bit, most significant bit first,
 //! and the last byte is padded with zero bits.
 //!
-//! The lengths were built from byte counts of the Markdown files of ToasterTalk and
-//! Scribobulate. Changing one changes the format of everything encoded with this table.
+//! The lengths were built from byte counts of the Markdown files of ToasterTalk
+//! (commit 29e6319) and Scribobulate (commit 1943fad, without `notices/`): each byte
+//! has its count plus one, and [`END`] the total byte count divided by 40. Changing one changes the format of everything encoded with this table.
 
 /// The end-of-field symbol.
 const END: usize = 256;

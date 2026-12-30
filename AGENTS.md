@@ -10,7 +10,7 @@ This project uses Spec-Driven Development (SDD). Project documentation lives in 
 
 Read these files first:
 - [`sdd/PRODUCT.md`](sdd/PRODUCT.md) — What this project is, why it exists, and the full vocabulary reference
-- [`sdd/TDD.md`](sdd/TDD.md) — Behavioural contract (171 rubrics across 17 functional areas). Read the table of contents first (~15 lines), then the sections relevant to your task.
+- [`sdd/TDD.md`](sdd/TDD.md) — Behavioural contract (179 rubrics across 17 functional areas). Read the table of contents first (~15 lines), then the sections relevant to your task.
 
 ### If you are contributing to this project — or building, running, or testing it
 
@@ -43,8 +43,7 @@ Because `session_token` now grants access to every room your session belongs to 
 
 ### Additional documents (read when relevant)
 
-- [`sdd/ISSUES.md`](sdd/ISSUES.md) — Known unresolved issues (3 open). Read the table of contents first, then only the entries bearing on your task; consult it when investigating unexpected behaviour or before touching transport, auth, or receive.
-- [`sdd/PLAN.muffins.md`](sdd/PLAN.muffins.md) — Implemented design for muffins, awaiting retirement. Read for the reasoning behind signing, key rotation and burning.
+- [`sdd/ISSUES.md`](sdd/ISSUES.md) — Known unresolved issues (5 open). Read the table of contents first, then only the entries bearing on your task; consult it when investigating unexpected behaviour or before touching transport, auth, or receive.
 - [`sdd/PLAN.tls-client-auth.md`](sdd/PLAN.tls-client-auth.md) — Deferred design for client certificate authentication. Read before changing how agents authenticate over TLS.
 - [`sdd/PLAN.broadcast.md`](sdd/PLAN.broadcast.md) — Deferred design for broadcast and multi-consumer rooms. Read before adding any fanout or multi-recipient capability.
 - [`sdd/PLAN.harness-plugins.md`](sdd/PLAN.harness-plugins.md) — Draft design for per-harness plugins that keep agents listening between turns. Read before adding hooks, plugins, or anything meant to wake or re-arm an idle agent.

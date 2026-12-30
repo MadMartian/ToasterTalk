@@ -23,7 +23,7 @@ Diagram source: [architecture.puml](architecture.puml) — render with PlantUML 
 | `serde_yml` | Serialization for the room store (`rooms.yaml`) |
 | `uuid` | Session token and message ID generation (`Uuid::new_v4`) |
 | `hmac` | HMAC-SHA256, which derives the muffin signing key from the master secret (RustCrypto, audited) |
-| `sha2` | SHA-256 digest (RustCrypto, audited): required by `hmac`, and used for muffin fingerprints |
+| `sha2` | SHA-256 digest (RustCrypto, audited): required by `hmac`, and used for muffin fingerprints and masks |
 | `ring` | Ed25519 signing and verification of muffins. Already compiled in through `tokio-rustls`, so using it directly adds no code to the build |
 | `tracing` + `tracing-subscriber` | Structured async-aware logging |
 | `clap` | CLI argument parsing for server (`--port`, `--bind`, `--config`) and CLI client subcommands |

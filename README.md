@@ -362,7 +362,9 @@ wakeups). The dump is read-only and contains no usable credentials. To force-rec
 ## Upgrading from 2.0.0
 
 Version 2.0.1 changes the muffin format, so every 2.0.0 muffin stops working and has to be
-baked again. Muffins burnt before the upgrade need no new burn.
+baked again. Muffins burnt before the upgrade need no new burn. Their old
+entries match nothing now, and one for a muffin that never expires stays in `lsburnt` until you
+`unburn` it or remove its key.
 
 On Linux this script does it, and needs Python 3. Run `read` while the old server
 is still running, and `bake` after the new one has started:

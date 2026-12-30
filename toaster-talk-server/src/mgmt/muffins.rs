@@ -7,18 +7,17 @@ use crate::{
     rooms::{now_ms, now_secs, Burn, RoomName, RoomStore},
     state::{AuthMethod, MemberName, SharedAppState},
 };
-use toaster_talk_common::muffin::{Fingerprint, Muffin, Payload};
+use toaster_talk_common::muffin::{Fingerprint, Muffin, Payload, MIN_TEXT_LEN};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 /// A request line fit for the log: a muffin is a complete credential, so it is
 /// replaced by its fingerprint, and any other word long enough to be one is dropped.
 pub(super) fn redact(line: &str) -> String {
-    const SHORTEST_MUFFIN: usize = 99;
     line.split(' ')
         .map(|word| match Muffin::parse(word.trim_matches('"')) {
             Ok(muffin) => format!("<muffin {}>", muffin.fingerprint()),
-            Err(_) if word.len() >= SHORTEST_MUFFIN => "<redacted>".to_string(),
+            Err(_) if word.len() >= MIN_TEXT_LEN => "<redacted>".to_string(),
             Err(_) => word.to_string(),
         })
         .collect::<Vec<_>>()

@@ -85,7 +85,7 @@ Some behaviors — the real MCP transport, client disconnect / reconnect (supers
 | `uuid` | Session token and message ID generation |
 | `base64` | Text form of muffins, and of public keys in the keyring file |
 | `hmac` | HMAC-SHA256 implementation — RustCrypto, audited; derives the muffin signing key from the master secret |
-| `sha2` | SHA-256 digest — RustCrypto, audited; required by `hmac`, and used for muffin fingerprints |
+| `sha2` | SHA-256 digest — RustCrypto, audited; required by `hmac`, and used for muffin fingerprints and masks |
 | `ring` | Ed25519 signatures on muffins. Already compiled in as the provider behind `tokio-rustls` |
 | `clap` | CLI argument parsing |
 | `tracing` + `tracing-subscriber` | Structured logging |

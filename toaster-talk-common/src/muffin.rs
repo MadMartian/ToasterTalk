@@ -21,7 +21,8 @@
 //!
 //! With [`COMPRESSED`] the text fields are one Huffman-coded run, otherwise each is a
 //! length byte and UTF-8. The payload is then XORed with a stream derived from the
-//! signature, so that no input shows as a run of one character. That is not
+//! signature, so that no input shows as a run of one character: nobody can choose
+//! text that cancels it, since the signature depends on that text. It is not
 //! encryption. The signature and the fingerprint cover the unmasked bytes.
 //!
 //! A muffin has exactly one valid spelling: a parser encodes what it read and refuses
@@ -52,6 +53,10 @@ const MAX_PAYLOAD_LEN: usize = 2 + 2 * 6 + 2 * (1 + 40) + (1 + MAX_DESCRIPTION_B
 
 /// The longest description, in bytes: an uncompressed field's length is one byte.
 pub const MAX_DESCRIPTION_BYTES: usize = u8::MAX as usize;
+
+/// The length of the shortest muffin's text. Anything that hides muffins by length
+/// must reach down to this.
+pub const MIN_TEXT_LEN: usize = 99;
 
 /// The latest time a six-byte millisecond field can hold.
 pub const MAX_TIME_MS: u64 = (1 << 48) - 1;
@@ -529,7 +534,7 @@ mod tests {
             seat: None,
             ..payload()
         };
-        assert_eq!(bake(p).to_text().len(), 99);
+        assert_eq!(bake(p).to_text().len(), MIN_TEXT_LEN);
     }
 
     #[test]
