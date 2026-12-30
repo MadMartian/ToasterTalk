@@ -364,28 +364,72 @@ further restricted to `[a-zA-Z0-9_-]`.
 
 ## Muffin format
 
-A muffin is a binary credential. Its fields run in this order with no padding, and
-integers are big-endian.
+A muffin is a binary credential. Its fields run in this order, integers are big-endian,
+and an absent field takes no bytes.
 
-| Field | Bytes | Meaning |
-|-------|-------|---------|
-| Key identifier | 1 | The key on the [keyring](#keyring-keyringyaml) that signed it. `1..=255` |
-| Baked at | 6 | Unix milliseconds. Not valid before this time |
-| Expiration | 6 | Unix milliseconds, not valid from this time on. Zero means never |
-| Room name | 1 + n | Length, then UTF-8. Never empty |
-| Seat name | 1 + n | Length zero makes this a room muffin |
-| Description | 1 + n | Length zero means none. Always none on a room muffin |
-| Signature | 64 | Ed25519, over the text `ToasterTalk muffin v1`, a zero byte, and every field above |
+| Field | Bytes | Present | Meaning |
+|-------|-------|---------|---------|
+| Flags | 1 | Always | Which optional fields follow, and how the text is stored |
+| Key identifier | 1 | Always | The key on the [keyring](#keyring-keyringyaml) that signed it. `1..=255` |
+| Baked at | 6 | Always | Unix milliseconds. Not valid before this time |
+| Expiration | 6 | Flag `0x01` | Unix milliseconds, not valid from this time on. Without it, never expires |
+| Room name | text | Always | |
+| Seat name | text | Flag `0x02` | Without it, a room muffin |
+| Description | text | Flag `0x04` | Only with a seat |
+| Signature | 64 | Always | Ed25519, over the text `ToasterTalk muffin v2`, a zero byte, and the payload |
 
-Its **payload** is every field but the signature, and its **fingerprint** is the
-SHA-256 of the payload, shown as 64 lowercase hex digits. Names follow the name constraints above, and the
-description the rules given for `join`. Missing or surplus bytes are refused.
+The **payload** is every field but the signature, and the **fingerprint** is the SHA-256
+of the payload, shown as 64 lowercase hex digits. Names follow the name constraints above,
+and the description the rules given for `join`.
+
+**Text fields.** With flag `0x08` set, the present text fields are [Huffman](#huffman-table)
+codes, each closed by an end-of-field symbol, packed bit to bit (most significant first) and
+padded once with zero bits to a whole byte. With it clear, each is a length byte and UTF-8.
+
+**Mask.** The whole payload, flags included, is XORed with SHA-256(signature, counter)
+blocks, the counter being one byte that starts at zero. The signature and fingerprint cover
+the unmasked bytes. The mask only keeps runs of one character out of the text: it is not
+encryption.
+
+**One spelling.** Missing or surplus bytes are refused, as is anything but this form:
+
+- Bits `0x10` to `0x80` of the flags are clear. `0x80` is kept for a later format to say
+  that a second byte of flags follows.
+- A field whose flag is set is not zero or empty.
+- Flag `0x08` is set exactly when the compressed form is shorter.
+- Padding is under 8 bits, all zero.
 
 There is no version byte. A later format would sign a different text, so that muffins
 of one version fail verification under another.
 
 In files, in `join` and in the management protocol, a muffin is one line of base64url text without
 padding.
+
+### Huffman table
+
+Code lengths in bits for symbols 0 to 256, sixteen to a row, where 256 is the end of a
+field. Codes are canonical: assigned in order of length, then symbol, starting from all
+zeros.
+
+```
+22 22 22 22 22 22 22 22 22 19 06 22 22 19 22 22
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+03 12 10 10 14 15 15 10 09 09 07 12 08 07 08 10
+10 09 10 11 11 11 11 11 11 12 10 10 12 12 11 15
+17 09 12 10 10 10 11 10 12 11 15 12 11 11 11 11
+11 14 10 10 09 12 13 11 13 13 15 11 13 11 16 10
+07 04 07 05 04 04 07 06 06 04 12 08 05 05 04 04
+06 07 05 04 04 05 07 07 09 08 12 12 09 12 13 22
+10 19 17 19 19 16 11 17 17 17 20 20 16 18 19 15
+17 17 11 13 10 19 13 16 16 20 14 18 13 17 20 16
+14 18 19 22 18 17 14 13 19 18 19 22 19 20 20 19
+20 19 18 19 19 20 19 16 13 19 22 21 19 18 21 22
+22 22 13 15 22 22 22 22 22 22 22 22 21 22 20 22
+20 21 22 22 22 22 22 22 18 18 22 20 22 22 22 22
+18 22 09 20 22 22 19 21 20 21 20 19 19 19 22 15
+16 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+05
+```
 
 ### Muffin files (operator → agent)
 

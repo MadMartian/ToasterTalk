@@ -359,6 +359,28 @@ The `invariants` block flags desyncs (e.g. orphaned waiters that can steal messa
 wakeups). The dump is read-only and contains no usable credentials. To force-recover a stuck room,
 `toaster-talk-cli kckall <room>` evicts everyone so the agents reconnect fresh.
 
+## Upgrading from 2.0.0
+
+Version 2.0.1 changes the muffin format, so every 2.0.0 muffin stops working and has to be
+baked again. Muffins burnt before the upgrade need no new burn.
+
+On Linux this script does it, and needs Python 3. Run `read` while the old server
+is still running, and `bake` after the new one has started:
+
+```bash
+scripts/convert-muffins-2.0.0-to-2.0.1.sh read
+make build && sudo make install && sudo systemctl restart toaster-talk
+scripts/convert-muffins-2.0.0-to-2.0.1.sh bake
+```
+
+`read` copies your muffins to `~/.toaster-talk/muffins.2.0.0.bak` and lists the newest one of
+each room and seat that the server accepts. `bake` removes the old files and bakes the
+replacements, keeping each seat, description and remaining lifetime (rounded down to whole
+days). It skips any muffin with less than a day left and says so. Both steps pass options
+such as `--socket` on to `toaster-talk-cli`. On other platforms, bake by hand.
+
+Then copy the new muffins to agents on other machines.
+
 ## Upgrading from version 1
 
 Version 2 does not read `.tok` files or a version 1 `rooms.yaml`. It refuses to start on the

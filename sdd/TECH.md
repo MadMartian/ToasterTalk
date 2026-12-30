@@ -154,6 +154,7 @@ For full parameter lists, response fields, and the delivered-message object, see
 |---|---|
 | `src/lib.rs` | Primitives shared by the server and CLI: `ct_bytes_eq` / `ct_str_eq` (constant-time comparison — single source of truth for session-token checks), `is_valid_member_name` / `is_valid_room_name` (name validation, breaking the rooms ← tools cycle), `parse_quoted_line` (management-protocol tokenizer used by both `mgmt.rs` and the CLI), `sanitize_filename`, and the time formatters. Contains no business logic. |
 | `src/muffin.rs` | The muffin format: converts between text, bytes and fields, enforces the parsing rules and computes the fingerprint. Knows nothing about keys |
+| `src/huffman.rs` | The fixed Huffman code for a muffin's text fields, private to the crate. Knows nothing about muffins |
 
 ## In-memory state model
 

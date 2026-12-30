@@ -1,3 +1,4 @@
+mod huffman;
 pub mod muffin;
 
 /// Constant-time byte-slice equality. Resistant to timing side-channels.

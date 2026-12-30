@@ -7,6 +7,7 @@ This is a living register of known problems, limitations, and deferred concerns.
 | ISS-003 | Member disconnect is not reliably detectable | Low |
 | ISS-013 | A misplaced or misspelled config key is silently ignored | Medium |
 | ISS-015 | A wait ended by eviction reports `preempted` | Medium |
+| ISS-016 | End-to-end CLI tests can run a stale CLI binary | Medium |
 
 ## Closed issues
 
@@ -75,3 +76,17 @@ When an agent is parked in a send-with-reply to member B and B reconnects (super
 This is the trade-off of the transfer-queue reconnect design: the *request* survives the reconnect, but the *reply* around a concurrent reconnect can be orphaned or duplicated.
 
 **Why it's closed**: accepted limitation of the transfer-queue reconnect design. The window is narrow (a recipient reconnect landing exactly during a send-with-reply to that member), and the sender always gets a clear `RecipientEvicted`; the request survives the reconnect and the reply is retrievable by a later `receive`. The only alternative, reusing the old `Arc<Inbox>` across reconnect, reworks the generation counter and the close/`RecipientEvicted` contract, a cost judged out of proportion to the window.
+
+---
+
+## ISS-016 — End-to-end CLI tests can run a stale CLI binary
+
+**Area**: Testing
+**Severity**: Medium (a green run can say nothing about the current CLI)
+**Status**: Open
+
+The tests in `toaster-talk-server/tests` run `toaster-talk-cli` from the debug target directory. `cargo test` does not rebuild it, because it belongs to another package, and the [build pipeline](POLICY.md#build-pipeline) builds only the release profile. An old binary therefore passes or fails on the previous code.
+
+**Workaround**: run `cargo build` before `cargo test`.
+
+**Mitigation options**: add the debug build to the pipeline, or have the test helper build the binary before first use.

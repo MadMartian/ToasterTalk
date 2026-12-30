@@ -18,7 +18,7 @@
 | 12 | Seats | 12.2, 12.3, 12.5 – 12.7 |
 | 13 | Diagnostics | 13.1 – 13.14 |
 | 14 | Transport Encryption | 14.1 – 14.7 |
-| M | Muffins | M.1 – M.30 |
+| M | Muffins | M.1 – M.38 |
 
 ---
 
@@ -1028,3 +1028,43 @@ receive without restarting the server or kicking members.
 - **Given** a server with a maximum lifetime configured
 - **When** the operator bakes a muffin with a longer one
 - **Then** the request is refused, stating the maximum
+
+### M.31 Absent fields take no space
+- **Given** a muffin without an expiration, seat or description
+- **When** it is baked
+- **Then** its bytes hold nothing for those fields
+
+### M.32 One spelling per muffin
+- **Given** a muffin that breaks any of the one-spelling rules
+- **When** an agent joins with it
+- **Then** the join is refused as not authentic
+
+### M.33 Old muffins are refused
+- **Given** a muffin baked in the previous layout
+- **When** an agent joins with it
+- **Then** the join is refused as not authentic
+
+### M.34 Text never grows
+- **Given** text that the table would make longer
+- **When** the muffin is baked
+- **Then** the text is stored uncompressed
+
+### M.35 Repeated input does not show
+- **Given** a description made of one character repeated 255 times
+- **When** the muffin is baked
+- **Then** its text has no run of one character longer than 4
+
+### M.36 Text survives the round trip
+- **Given** any valid room name, seat name and description, non-ASCII included
+- **When** the muffin is baked and parsed
+- **Then** all three come back unchanged
+
+### M.37 Conversion keeps the originals
+- **Given** muffins in the muffin directory
+- **When** the operator converts them
+- **Then** every original is in the backup, unchanged
+
+### M.38 Conversion restores no access
+- **Given** a burnt or expired muffin
+- **When** the operator converts
+- **Then** no replacement is baked for it, unless a newer muffin for the same room and seat is accepted

@@ -5,19 +5,29 @@
 //! and computes the fingerprint. It knows nothing about keys: a parsed [`Muffin`]
 //! is well formed, **not** authentic. The server's keyring decides that.
 //!
-//! Fields run in this order with no padding, integers big-endian:
+//! The payload is every field but the signature. Integers are big-endian, and a field
+//! that is absent takes no bytes:
 //!
 //! | Field | Bytes |
 //! |---|---|
+//! | Flags | 1 |
 //! | Key identifier | 1 |
 //! | Baked at (Unix ms) | 6 |
-//! | Expiration (Unix ms, zero = never) | 6 |
-//! | Room name | 1 + n |
-//! | Seat name (empty = room muffin) | 1 + n |
-//! | Description (empty = none) | 1 + n |
-//! | Signature | 64 |
+//! | Expiration (Unix ms), with [`HAS_EXPIRY`] | 6 |
+//! | Room name | text |
+//! | Seat name, with [`HAS_SEAT`] | text |
+//! | Description, with [`HAS_DESCRIPTION`] | text |
+//! | Signature, not part of the payload | 64 |
+//!
+//! With [`COMPRESSED`] the text fields are one Huffman-coded run, otherwise each is a
+//! length byte and UTF-8. The payload is then XORed with a stream derived from the
+//! signature, so that no input shows as a run of one character. That is not
+//! encryption. The signature and the fingerprint cover the unmasked bytes.
+//!
+//! A muffin has exactly one valid spelling: a parser encodes what it read and refuses
+//! any difference.
 
-use crate::{is_valid_member_name, is_valid_room_name};
+use crate::{huffman, is_valid_member_name, is_valid_room_name};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,9 +38,19 @@ pub const SIGNATURE_LEN: usize = 64;
 
 /// Text the signature covers ahead of the payload. Not stored in the muffin; a
 /// later format changes it, so muffins of one version fail under another.
-const SIGNING_CONTEXT: &[u8] = b"ToasterTalk muffin v1\0";
+const SIGNING_CONTEXT: &[u8] = b"ToasterTalk muffin v2\0";
 
-/// The longest description, in bytes: its length is stored in one byte.
+const HAS_EXPIRY: u8 = 0x01;
+const HAS_SEAT: u8 = 0x02;
+const HAS_DESCRIPTION: u8 = 0x04;
+const COMPRESSED: u8 = 0x08;
+
+/// The most bytes a payload can take: flags, key identifier, two times, two names and
+/// a description, the text stored uncompressed. It also keeps the mask's one-byte
+/// block counter from running out.
+const MAX_PAYLOAD_LEN: usize = 2 + 2 * 6 + 2 * (1 + 40) + (1 + MAX_DESCRIPTION_BYTES);
+
+/// The longest description, in bytes: an uncompressed field's length is one byte.
 pub const MAX_DESCRIPTION_BYTES: usize = u8::MAX as usize;
 
 /// The latest time a six-byte millisecond field can hold.
@@ -45,6 +65,8 @@ pub enum MuffinError {
     Truncated,
     #[error("has surplus bytes")]
     Surplus,
+    #[error("is not in its one valid spelling")]
+    Spelling,
     #[error("room name is not valid")]
     RoomName,
     #[error("seat name is not valid")]
@@ -158,40 +180,93 @@ impl Payload {
             return Err(MuffinError::Time);
         }
 
-        let mut out = vec![self.key_id];
-        for time in [self.baked_at_ms, self.expires_at_ms.unwrap_or(0)] {
+        // An empty description is no description.
+        let description = description.filter(|d| !d.is_empty());
+        let texts: Vec<&[u8]> = [Some(self.room.as_str()), seat, description]
+            .into_iter()
+            .flatten()
+            .map(str::as_bytes)
+            .collect();
+        let compressed = huffman::encode(&texts);
+        let plain_len: usize = texts.iter().map(|t| 1 + t.len()).sum();
+        let compress = compressed.len() < plain_len;
+
+        let mut flags = 0;
+        for (present, flag) in [
+            (self.expires_at_ms.is_some(), HAS_EXPIRY),
+            (seat.is_some(), HAS_SEAT),
+            (description.is_some(), HAS_DESCRIPTION),
+            (compress, COMPRESSED),
+        ] {
+            if present {
+                flags |= flag;
+            }
+        }
+        let mut out = vec![flags, self.key_id];
+        for time in [Some(self.baked_at_ms), self.expires_at_ms]
+            .into_iter()
+            .flatten()
+        {
             out.extend_from_slice(&time.to_be_bytes()[2..]);
         }
-        for text in [&self.room, seat.unwrap_or(""), description.unwrap_or("")] {
-            // `check_names` bounds every field to 255 bytes.
-            out.push(text.len() as u8);
-            out.extend_from_slice(text.as_bytes());
+        if compress {
+            out.extend_from_slice(&compressed);
+        } else {
+            for text in texts {
+                // `check_names` bounds every field to 255 bytes.
+                out.push(text.len() as u8);
+                out.extend_from_slice(text);
+            }
         }
         Ok(out)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, MuffinError> {
         let mut rest = bytes;
+        let flags = take(&mut rest, 1)?[0];
         let key_id = take(&mut rest, 1)?[0];
         let baked_at_ms = take_time(&mut rest)?;
-        let expires_at_ms = Some(take_time(&mut rest)?).filter(|t| *t != 0);
-        let room = take_text(&mut rest)?.ok_or(MuffinError::RoomName)?;
-        let seat = take_text(&mut rest)?.ok_or(MuffinError::SeatName)?;
-        let description = take_text(&mut rest)?.ok_or(DescriptionError::Characters)?;
+        let expires_at_ms = if flags & HAS_EXPIRY != 0 {
+            Some(take_time(&mut rest)?)
+        } else {
+            None
+        };
+        let count = 1 + [HAS_SEAT, HAS_DESCRIPTION]
+            .iter()
+            .filter(|flag| flags & **flag != 0)
+            .count();
+        let mut texts = take_texts(&mut rest, count, flags & COMPRESSED != 0)?.into_iter();
         if !rest.is_empty() {
             return Err(MuffinError::Surplus);
         }
-        let seat = Some(seat).filter(|s| !s.is_empty());
-        let description = Some(description).filter(|s| !s.is_empty());
-        check_names(&room, seat.as_deref(), description.as_deref())?;
-        Ok(Self {
+        let mut next = || texts.next().map(String::from_utf8);
+        let room = next().and_then(Result::ok).ok_or(MuffinError::RoomName)?;
+        let seat = match flags & HAS_SEAT {
+            0 => None,
+            _ => Some(next().and_then(Result::ok).ok_or(MuffinError::SeatName)?),
+        };
+        let description = match flags & HAS_DESCRIPTION {
+            0 => None,
+            _ => Some(
+                next()
+                    .and_then(Result::ok)
+                    .ok_or(DescriptionError::Characters)?,
+            ),
+        };
+        let payload = Self {
             key_id,
             baked_at_ms,
             expires_at_ms,
             room,
             seat,
             description,
-        })
+        };
+        // Encoding checks the fields, and settles every other choice of spelling:
+        // unassigned flags, empty fields, compression and padding.
+        if payload.encode()? != bytes {
+            return Err(MuffinError::Spelling);
+        }
+        Ok(payload)
     }
 }
 
@@ -227,11 +302,44 @@ fn take_time(rest: &mut &[u8]) -> Result<u64, MuffinError> {
         .fold(0, |acc, b| (acc << 8) | u64::from(*b)))
 }
 
-/// A length-prefixed text field, or `None` when its bytes are not UTF-8.
-fn take_text(rest: &mut &[u8]) -> Result<Option<String>, MuffinError> {
-    let len = usize::from(take(rest, 1)?[0]);
-    let bytes = take(rest, len)?;
-    Ok(std::str::from_utf8(bytes).ok().map(str::to_owned))
+/// The bytes of `count` text fields, taken from the front of `rest`.
+fn take_texts(
+    rest: &mut &[u8],
+    count: usize,
+    compressed: bool,
+) -> Result<Vec<Vec<u8>>, MuffinError> {
+    if !compressed {
+        return (0..count)
+            .map(|_| {
+                let len = usize::from(take(rest, 1)?[0]);
+                Ok(take(rest, len)?.to_vec())
+            })
+            .collect();
+    }
+    let mut decoder = huffman::Decoder::new(rest);
+    let texts = (0..count)
+        .map(|_| decoder.field(MAX_DESCRIPTION_BYTES))
+        .collect::<Result<_, _>>()
+        .map_err(|e| match e {
+            huffman::DecodeError::Truncated => MuffinError::Truncated,
+            huffman::DecodeError::TooLong => MuffinError::Surplus,
+        })?;
+    take(rest, decoder.consumed())?;
+    Ok(texts)
+}
+
+/// XOR `payload` with SHA-256(signature, counter) blocks. Applying it twice restores
+/// the original.
+fn mask(payload: &mut [u8], signature: &[u8; SIGNATURE_LEN]) {
+    for (counter, block) in (0..=u8::MAX).zip(payload.chunks_mut(32)) {
+        let stream = Sha256::new()
+            .chain_update(signature)
+            .chain_update([counter])
+            .finalize();
+        for (byte, key) in block.iter_mut().zip(stream) {
+            *byte ^= key;
+        }
+    }
 }
 
 /// The bytes a signature covers for a given encoded payload.
@@ -278,19 +386,27 @@ impl Muffin {
         let bytes = URL_SAFE_NO_PAD
             .decode(text.trim())
             .map_err(|_| MuffinError::Encoding)?;
-        let (encoded, signature) = bytes
+        let (masked, signature) = bytes
             .split_last_chunk::<SIGNATURE_LEN>()
             .ok_or(MuffinError::Truncated)?;
+        if masked.len() > MAX_PAYLOAD_LEN {
+            return Err(MuffinError::Surplus);
+        }
+        let mut encoded = masked.to_vec();
+        mask(&mut encoded, signature);
         Ok(Self {
-            payload: Payload::decode(encoded)?,
-            encoded: encoded.to_vec(),
+            payload: Payload::decode(&encoded)?,
+            encoded,
             signature: *signature,
         })
     }
 
     /// The complete credential as one line of base64url text.
     pub fn to_text(&self) -> String {
-        URL_SAFE_NO_PAD.encode([self.encoded.as_slice(), &self.signature].concat())
+        let mut bytes = self.encoded.clone();
+        mask(&mut bytes, &self.signature);
+        bytes.extend_from_slice(&self.signature);
+        URL_SAFE_NO_PAD.encode(bytes)
     }
 
     pub fn payload(&self) -> &Payload {
@@ -330,30 +446,104 @@ mod tests {
         Muffin::bake(payload, |_| [7; SIGNATURE_LEN]).unwrap()
     }
 
-    /// Text of `payload_bytes` followed by a dummy signature.
+    /// Text of `payload_bytes`, masked, followed by a dummy signature.
     fn text_of(payload_bytes: &[u8]) -> String {
-        URL_SAFE_NO_PAD.encode([payload_bytes, &[7; SIGNATURE_LEN]].concat())
+        let mut bytes = payload_bytes.to_vec();
+        mask(&mut bytes, &[7; SIGNATURE_LEN]);
+        bytes.extend_from_slice(&[7; SIGNATURE_LEN]);
+        URL_SAFE_NO_PAD.encode(bytes)
     }
 
+    fn parse(payload_bytes: &[u8]) -> Result<Muffin, MuffinError> {
+        Muffin::parse(&text_of(payload_bytes))
+    }
+
+    /// A payload with every field, its text long enough to be compressed.
+    fn full() -> Payload {
+        Payload {
+            expires_at_ms: Some(MAX_TIME_MS),
+            description: Some("reviews the changes for security faults".into()),
+            ..payload()
+        }
+    }
+
+    /// Flags, key identifier and a time, ahead of hand-written text fields.
+    fn head(flags: u8) -> Vec<u8> {
+        vec![flags, 1, 0, 0, 0, 0, 0, 1]
+    }
+
+    // Short names with rare bytes do not compress, so the layout shows as it is.
     #[test]
     fn layout_matches_the_documented_field_order() {
         let p = Payload {
             key_id: 9,
             baked_at_ms: 0x0102_0304_0506,
             expires_at_ms: Some(0x1112_1314_1516),
-            room: "r".into(),
-            seat: Some("s".into()),
-            description: Some("d".into()),
+            room: "Q".into(),
+            seat: Some("Z".into()),
+            description: Some("~".into()),
         };
         assert_eq!(
             p.encode().unwrap(),
-            [9, 1, 2, 3, 4, 5, 6, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 1, b'r', 1, b's', 1, b'd']
+            [
+                0x07, 9, 1, 2, 3, 4, 5, 6, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 1, b'Q', 1, b'Z', 1,
+                b'~'
+            ]
         );
     }
 
+    // Rubric M.31.
     #[test]
-    fn seat_muffin_text_is_130_characters() {
-        assert_eq!(bake(payload()).to_text().len(), 130);
+    fn absent_fields_take_no_bytes() {
+        let p = Payload {
+            seat: None,
+            room: "Q".into(),
+            ..payload()
+        };
+        let encoded = p.encode().unwrap();
+        assert_eq!(encoded.len(), 1 + 1 + 6 + 2);
+        assert_eq!(encoded[0], 0);
+    }
+
+    #[test]
+    fn compressed_text_is_one_padded_run_of_codes() {
+        let encoded = full().encode().unwrap();
+        assert_eq!(encoded[0], 0x0f);
+        let texts = huffman::encode(&[
+            b"qa-review",
+            b"security",
+            b"reviews the changes for security faults",
+        ]);
+        assert_eq!(encoded[14..], texts);
+    }
+
+    #[test]
+    fn seat_muffin_text_is_114_characters() {
+        assert_eq!(bake(payload()).to_text().len(), 114);
+    }
+
+    #[test]
+    fn the_shortest_muffin_is_99_characters() {
+        let p = Payload {
+            room: "e".into(),
+            seat: None,
+            ..payload()
+        };
+        assert_eq!(bake(p).to_text().len(), 99);
+    }
+
+    #[test]
+    fn the_mask_covers_the_whole_payload() {
+        let muffin = bake(full());
+        let bytes = URL_SAFE_NO_PAD.decode(muffin.to_text()).unwrap();
+        let (masked, signature) = bytes.split_last_chunk::<SIGNATURE_LEN>().unwrap();
+        let mut expected = muffin.encoded.clone();
+        for (counter, block) in expected.chunks_mut(32).enumerate() {
+            let stream = Sha256::digest([signature.as_slice(), &[counter as u8]].concat());
+            block.iter_mut().zip(stream).for_each(|(b, k)| *b ^= k);
+        }
+        assert!(expected.len() > 32, "needs a second block");
+        assert_eq!(masked, expected);
     }
 
     #[test]
@@ -364,22 +554,29 @@ mod tests {
             [0; SIGNATURE_LEN]
         })
         .unwrap();
-        assert!(seen.starts_with(b"ToasterTalk muffin v1\0\x01"));
+        assert!(seen.starts_with(b"ToasterTalk muffin v2\0\x0a\x01"));
         assert_eq!(seen, muffin.signed_message());
     }
 
+    // Rubrics M.34 and M.36.
     #[test]
     fn text_round_trips_every_field() {
-        let full = Payload {
-            expires_at_ms: Some(MAX_TIME_MS),
-            description: Some("é".repeat(127)),
-            ..payload()
-        };
         let room = Payload {
             seat: None,
             ..payload()
         };
-        for p in [payload(), full, room] {
+        let longest = Payload {
+            room: "é".repeat(20),
+            seat: Some("Z".repeat(40)),
+            description: Some("é".repeat(127)),
+            ..full()
+        };
+        let rare = Payload {
+            room: "\u{65e5}\u{672c}".into(),
+            description: Some("\u{1F35E}".repeat(8)),
+            ..full()
+        };
+        for p in [payload(), full(), room, longest, rare] {
             let muffin = bake(p.clone());
             let parsed = Muffin::parse(&format!(" {}\r\n", muffin.to_text())).unwrap();
             assert_eq!(parsed, muffin);
@@ -387,19 +584,109 @@ mod tests {
         }
     }
 
+    // Rubric M.34.
     #[test]
-    fn missing_or_surplus_bytes_are_refused() {
-        let encoded = payload().encode().unwrap();
-        for len in 0..encoded.len() {
-            assert_eq!(
-                Muffin::parse(&text_of(&encoded[..len])),
-                Err(MuffinError::Truncated),
-                "length {len}"
+    fn text_the_table_would_lengthen_is_stored_as_it_is() {
+        let p = Payload {
+            description: Some("\u{1F35E}".repeat(20)),
+            ..payload()
+        };
+        let encoded = p.encode().unwrap();
+        assert_eq!(encoded[0] & COMPRESSED, 0);
+        assert_eq!(encoded.len(), 8 + 10 + 9 + 81);
+    }
+
+    // Rubric M.35.
+    #[test]
+    fn repeated_input_does_not_show() {
+        for c in [' ', 'e', 'a', '~'] {
+            let p = Payload {
+                description: Some(c.to_string().repeat(255)),
+                ..payload()
+            };
+            let muffin = bake(p);
+            let text = muffin.to_text();
+            // Leave out the dummy signature, which is itself repetitive.
+            let shown = &text.as_bytes()[..muffin.encoded.len() * 4 / 3];
+            assert!(
+                !shown.windows(5).any(|w| w.iter().all(|b| *b == w[0])),
+                "{text}"
             );
         }
-        let surplus = [encoded.as_slice(), &[0]].concat();
-        assert_eq!(Muffin::parse(&text_of(&surplus)), Err(MuffinError::Surplus));
+    }
+
+    #[test]
+    fn missing_or_surplus_bytes_are_refused() {
+        for p in [payload(), full()] {
+            let encoded = p.encode().unwrap();
+            for len in 0..encoded.len() {
+                assert_eq!(
+                    parse(&encoded[..len]),
+                    Err(MuffinError::Truncated),
+                    "length {len}"
+                );
+            }
+            let surplus = [encoded.as_slice(), &[0]].concat();
+            assert_eq!(parse(&surplus), Err(MuffinError::Surplus));
+        }
+        assert_eq!(parse(&[0; MAX_PAYLOAD_LEN + 1]), Err(MuffinError::Surplus));
         assert_eq!(Muffin::parse(""), Err(MuffinError::Truncated));
+    }
+
+    // Rubric M.32.
+    #[test]
+    fn every_other_spelling_is_refused() {
+        let plain = |flags: u8, texts: &[u8]| parse(&[head(flags), texts.to_vec()].concat());
+        assert!(plain(0, b"\x01Q").is_ok());
+        for bit in [0x10, 0x20, 0x40, 0x80] {
+            assert_eq!(plain(bit, b"\x01Q"), Err(MuffinError::Spelling), "{bit:#x}");
+        }
+        assert_eq!(
+            plain(HAS_EXPIRY, b"\0\0\0\0\0\0\x01Q"),
+            Err(MuffinError::Time)
+        );
+        assert_eq!(plain(HAS_SEAT, b"\x01Q\0"), Err(MuffinError::SeatName));
+        assert_eq!(
+            plain(HAS_SEAT | HAS_DESCRIPTION, b"\x01Q\x01s\0"),
+            Err(MuffinError::Spelling)
+        );
+        assert_eq!(
+            plain(HAS_DESCRIPTION, b"\x01Q\x01d"),
+            Err(MuffinError::DescriptionWithoutSeat)
+        );
+
+        // Compressed although no shorter, and uncompressed although longer.
+        let no_shorter = huffman::encode(&[b"e"]);
+        assert_eq!(no_shorter.len(), 2);
+        assert_eq!(plain(COMPRESSED, &no_shorter), Err(MuffinError::Spelling));
+        assert_eq!(plain(0, b"\x09qa-review"), Err(MuffinError::Spelling));
+    }
+
+    // Rubric M.32.
+    #[test]
+    fn padding_must_be_zero() {
+        let p = Payload {
+            seat: None,
+            room: "eeee".into(),
+            ..payload()
+        };
+        let mut encoded = p.encode().unwrap();
+        // Four codes of 4 bits and an end of 5 leave 3 bits of padding.
+        assert_eq!((encoded[0], encoded.len()), (COMPRESSED, 8 + 3));
+        *encoded.last_mut().unwrap() |= 1;
+        assert_eq!(parse(&encoded), Err(MuffinError::Spelling));
+    }
+
+    // Rubric M.33.
+    #[test]
+    fn a_muffin_in_the_previous_layout_is_refused() {
+        let old = [
+            &[1u8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0][..],
+            b"\x09qa-review\x08security\0",
+            &[7; SIGNATURE_LEN],
+        ]
+        .concat();
+        assert!(Muffin::parse(&URL_SAFE_NO_PAD.encode(old)).is_err());
     }
 
     #[test]
@@ -440,21 +727,22 @@ mod tests {
 
     #[test]
     fn invalid_fields_are_refused_on_parsing() {
-        let head = [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-        let parse = |tail: &[u8]| Muffin::parse(&text_of(&[&head, tail].concat())).unwrap_err();
-        assert_eq!(parse(b"\x00\x01s\x00"), MuffinError::RoomName);
-        assert_eq!(parse(b"\x01\xff\x01s\x00"), MuffinError::RoomName);
-        assert_eq!(parse(b"\x01r\x01/\x00"), MuffinError::SeatName);
-        assert_eq!(
-            parse(b"\x01r\x00\x01d"),
-            MuffinError::DescriptionWithoutSeat
-        );
+        let refused =
+            |flags: u8, texts: &[u8]| parse(&[head(flags), texts.to_vec()].concat()).unwrap_err();
+        assert_eq!(refused(0, b"\0"), MuffinError::RoomName);
+        assert_eq!(refused(0, b"\x01\xff"), MuffinError::RoomName);
+        assert_eq!(refused(HAS_SEAT, b"\x01r\x01/"), MuffinError::SeatName);
         for description in [b"\x01\xff", b"\x01\"", b"\x01\n"] {
             assert_eq!(
-                parse(&[b"\x01r\x01s".as_slice(), description].concat()),
+                refused(
+                    HAS_SEAT | HAS_DESCRIPTION,
+                    &[b"\x01r\x01s".as_slice(), description].concat()
+                ),
                 MuffinError::Description(DescriptionError::Characters)
             );
         }
+        let overlong = huffman::encode(&[&[b'e'; 256]]);
+        assert_eq!(refused(COMPRESSED, &overlong), MuffinError::Surplus);
     }
 
     #[test]

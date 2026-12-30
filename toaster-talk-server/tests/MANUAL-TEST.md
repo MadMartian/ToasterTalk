@@ -530,6 +530,20 @@ the old key's muffins.
 |---|---|
 | **Expected** | Step 4 lists `devroom/probe_a` and nobody else, and probe_a's `receive` returns promptly. Step 6 is refused as not authentic. |
 
+### MT-13 — An agent retypes a long muffin into `join` (TDD M.35, M.36)
+
+**Purpose:** the only way a muffin reaches the server is through an agent retyping it, which
+no test in `cargo test` does. Run it after a change to the muffin format.
+
+**Steps:**
+1. `$DEV addmb devroom probe_c --desc "$(printf 'e%.0s' {1..200}) — révise les changements"`
+2. probe_c reads its muffin file, connects, and joins with the contents. Its brief says to
+   join once and to report the exact result, without a second attempt.
+
+| | Result |
+|---|---|
+| **Expected** | The first `join` succeeds and returns the whole description unchanged. |
+
 ---
 
 ## Cleanup

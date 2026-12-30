@@ -14,7 +14,7 @@ use tracing::{info, warn};
 /// A request line fit for the log: a muffin is a complete credential, so it is
 /// replaced by its fingerprint, and any other word long enough to be one is dropped.
 pub(super) fn redact(line: &str) -> String {
-    const SHORTEST_MUFFIN: usize = 100;
+    const SHORTEST_MUFFIN: usize = 99;
     line.split(' ')
         .map(|word| match Muffin::parse(word.trim_matches('"')) {
             Ok(muffin) => format!("<muffin {}>", muffin.fingerprint()),
